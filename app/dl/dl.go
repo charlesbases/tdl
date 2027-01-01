@@ -63,7 +63,7 @@ func Run(ctx context.Context, c *telegram.Client, kvd storage.Storage, opts Opti
 		{Data: opts.URLs, Parser: tmessage.FromURL(ctx, pool, kvd, opts.URLs)},
 		{Data: opts.Files, Parser: tmessage.FromFile(ctx, pool, kvd, opts.Files, true)},
 	}
-	dialogs, err := collectDialogs(parsers)
+	dialogs, err := collectDialogs(ctx, pool, parsers)
 	if err != nil {
 		return err
 	}
@@ -92,25 +92,32 @@ func Run(ctx context.Context, c *telegram.Client, kvd storage.Storage, opts Opti
 		color.Yellow("Restart download by 'restart' flag")
 	}
 
-	defer func() { // save progress
-		if rerr != nil { // download is interrupted
-			multierr.AppendInto(&rerr, saveProgress(ctx, kvd, it))
-		} else { // if finished, we should clear resume key
-			multierr.AppendInto(&rerr, kvd.Delete(ctx, key.Resume(it.Fingerprint())))
-		}
-	}()
-
 	dlProgress := prog.New(utils.Byte.FormatBinaryBytes)
 	dlProgress.SetNumTrackersExpected(it.Total())
+	pinned := prog.NewPinned(dlProgress)
+
+	monitorCtx, cancelMonitor := context.WithCancel(ctx)
+	var waitPS func()
 	if !viper.GetBool(consts.FlagDisableProgressPS) {
-		prog.EnablePS(ctx, dlProgress)
+		waitPS = pinned.StartPS(monitorCtx)
 	}
+
+	progHandler := newProgress(dlProgress, pinned, it, opts)
+	defer func() { // save progress
+		saveCtx := context.WithoutCancel(ctx)
+		if rerr != nil || progHandler.Failed() > 0 { // download is interrupted or partially failed
+			multierr.AppendInto(&rerr, saveProgress(saveCtx, kvd, it))
+		} else { // if finished, we should clear resume key
+			multierr.AppendInto(&rerr, kvd.Delete(saveCtx, key.Resume(it.Fingerprint())))
+		}
+	}()
+	waitMonitor := progHandler.StartMonitor(monitorCtx)
 
 	options := downloader.Options{
 		Pool:     pool,
 		Threads:  viper.GetInt(consts.FlagThreads),
 		Iter:     it,
-		Progress: newProgress(dlProgress, it, opts),
+		Progress: progHandler,
 	}
 	limit := viper.GetInt(consts.FlagLimit)
 
@@ -123,8 +130,13 @@ func Run(ctx context.Context, c *telegram.Client, kvd storage.Storage, opts Opti
 
 	color.Green("All files will be downloaded to '%s' dir", opts.Dir)
 
-	go dlProgress.Render()
+	prog.Start(dlProgress)
 	defer func() {
+		cancelMonitor()
+		waitMonitor()
+		if waitPS != nil {
+			waitPS()
+		}
 		prog.Wait(ctx, dlProgress)
 
 		// Notify user if any messages were skipped due to deletion
@@ -145,10 +157,15 @@ func Run(ctx context.Context, c *telegram.Client, kvd storage.Storage, opts Opti
 	return downloader.New(options).Download(ctx, limit)
 }
 
-func collectDialogs(parsers []parser) ([][]*tmessage.Dialog, error) {
+func collectDialogs(ctx context.Context, pool dcpool.Pool, parsers []parser) ([][]*tmessage.Dialog, error) {
 	var dialogs [][]*tmessage.Dialog
 	for _, p := range parsers {
-		d, err := tmessage.Parse(p.Parser)
+		var d []*tmessage.Dialog
+		err := retryMetadata(ctx, pool, func() error {
+			var perr error
+			d, perr = tmessage.Parse(p.Parser)
+			return perr
+		})
 		if err != nil {
 			return nil, err
 		}

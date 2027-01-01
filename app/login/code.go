@@ -26,6 +26,7 @@ func Code(ctx context.Context) error {
 	if err = kvd.Set(ctx, key.App(), []byte(tclient.AppDesktop)); err != nil {
 		return errors.Wrap(err, "set app")
 	}
+	_ = kvd.Delete(ctx, key.Account())
 
 	c, err := tclient.New(ctx, tclient.Options{
 		KV:               kvd,
@@ -52,6 +53,7 @@ func Code(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
+		saveAccount(ctx, kvd, accountFromUser(user, TypeCode.String()))
 
 		color.Green("Login successfully! ID: %d, Username: %s", user.ID, user.Username)
 

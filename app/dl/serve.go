@@ -77,9 +77,9 @@ func serve(ctx context.Context,
 			cache.Store(r.URL.Path, item)
 		}
 
-		api := pool.Client(ctx, item.DC)
+		api := pool.FileClient(ctx, item.DC)
 		if takeout {
-			api = pool.Takeout(ctx, item.DC)
+			api = pool.FileTakeout(ctx, item.DC)
 		}
 
 		u := partio.NewStreamer(

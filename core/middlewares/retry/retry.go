@@ -2,7 +2,7 @@ package retry
 
 import (
 	"context"
-	"fmt"
+	"time"
 
 	"github.com/go-faster/errors"
 	"github.com/gotd/td/bin"
@@ -21,7 +21,14 @@ var internalErrors = []string{
 	"RPC_MCGET_FAIL",
 	"WORKER_BUSY_TOO_LONG_RETRY", // #462
 	"memory limit exit",          // #504
+	"CONNECTION_LAYER_INVALID",
+	"CONNECTION_NOT_INITED",
 }
+
+const (
+	retryBaseDelay = 200 * time.Millisecond
+	retryMaxDelay  = 2 * time.Second
+)
 
 type retry struct {
 	max    int
@@ -30,22 +37,38 @@ type retry struct {
 
 func (r retry) Handle(next tg.Invoker) telegram.InvokeFunc {
 	return func(ctx context.Context, input bin.Encoder, output bin.Decoder) error {
-		retries := 0
+		var lastErr error
 
-		for retries < r.max {
-			if err := next.Invoke(ctx, input, output); err != nil {
-				if tgerr.Is(err, r.errors...) {
-					logctx.From(ctx).Debug("retry middleware", zap.Int("retries", retries), zap.Error(err))
-					retries++
-					continue
-				}
+		for retries := 0; retries < r.max; retries++ {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+
+			err := next.Invoke(ctx, input, output)
+			if err == nil {
+				return nil
+			}
+			if !tgerr.Is(err, r.errors...) {
 				return errors.Wrap(err, "retry middleware skip")
 			}
 
-			return nil
+			lastErr = err
+			logctx.From(ctx).Debug("retry middleware", zap.Int("retries", retries), zap.Error(err))
+			if retries+1 >= r.max {
+				break
+			}
+
+			delay := min(retryBaseDelay*time.Duration(retries+1), retryMaxDelay)
+			timer := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-timer.C:
+			}
 		}
 
-		return fmt.Errorf("retry limit reached after %d attempts", r.max)
+		return errors.Wrapf(lastErr, "retry limit reached after %d attempts", r.max)
 	}
 }
 

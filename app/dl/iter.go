@@ -6,18 +6,23 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
+	"io"
 	"maps"
+	"net"
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"text/template"
 	"time"
 
 	"github.com/go-faster/errors"
 	"github.com/gotd/td/constant"
+	"github.com/gotd/td/pool"
 	"github.com/gotd/td/telegram/peers"
 	"github.com/gotd/td/tg"
+	"github.com/gotd/td/tgerr"
 	"go.uber.org/atomic"
 	"go.uber.org/zap"
 
@@ -34,6 +39,111 @@ import (
 )
 
 const tempExt = ".tmp"
+
+var (
+	metadataMinBackoff = time.Second
+	metadataMaxBackoff = 30 * time.Second
+)
+
+// retryMetadata retries transient network/proxy/flood errors during message metadata
+// resolution while failing fast on local parse errors, deleted messages, or permanent RPC errors.
+func retryMetadata(ctx context.Context, dcPool dcpool.Pool, fn func() error) error {
+	for attempt := 1; ; attempt++ {
+		err := fn()
+		if err == nil || ctx.Err() != nil || !isTransientMetadataError(err) {
+			return err
+		}
+
+		if attempt >= 2 || errors.Is(err, context.DeadlineExceeded) {
+			dcPool.ResetDefault()
+		}
+
+		wait := metadataBackoffDelay(err, attempt)
+		logctx.From(ctx).Warn("Metadata request failed, retrying",
+			zap.Int("attempt", attempt),
+			zap.Duration("next_retry_in", wait),
+			zap.Error(err),
+		)
+
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
+func metadataBackoffDelay(err error, attempt int) time.Duration {
+	if fw, ok := tgerr.AsFloodWait(err); ok && fw > 0 {
+		return fw
+	}
+	delay := metadataMinBackoff
+	for i := 1; i < attempt && delay < metadataMaxBackoff; i++ {
+		delay *= 2
+		if delay > metadataMaxBackoff {
+			delay = metadataMaxBackoff
+		}
+	}
+	return delay
+}
+
+func isTransientMetadataError(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, tutil.ErrMessageDeleted) {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, pool.ErrConnDead) {
+		return true
+	}
+
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return true
+	}
+
+	if rpcErr, ok := tgerr.As(err); ok {
+		if rpcErr.Code >= 500 || rpcErr.Code == -503 || rpcErr.Code == 420 {
+			return true
+		}
+		return rpcErr.IsOneOf(
+			"FLOOD_WAIT",
+			"FLOOD_PREMIUM_WAIT",
+			"CONNECTION_LAYER_INVALID",
+			"CONNECTION_NOT_INITED",
+			"TIMEOUT",
+			"Timedout",
+			"RPC_CALL_FAIL",
+			"RPC_MCGET_FAIL",
+			"WORKER_BUSY_TOO_LONG_RETRY",
+			"No workers running",
+			"memory limit exit",
+		)
+	}
+
+	// 识别 gotd/代理传输层包装后的瞬态断连文本，避免把本地无效链接或文件不存在误判为可重试错误。
+	msg := strings.ToLower(err.Error())
+	for _, token := range []string{
+		"engine forcibly closed",
+		"engine was closed",
+		"connection reset",
+		"broken pipe",
+		"dial proxy",
+		"proxy connect",
+		"dc closed",
+		"wsarecv",
+		"wsasend",
+		"unexpected eof",
+	} {
+		if strings.Contains(msg, token) {
+			return true
+		}
+	}
+	return false
+}
 
 type fileTemplate struct {
 	DialogID     int64
@@ -193,13 +303,23 @@ func (i *iter) process(ctx context.Context) (ret bool, skip bool) {
 		}
 	}
 
-	from, err := i.manager.FromInputPeer(ctx, peer)
-	if err != nil {
+	var (
+		from    peers.Peer
+		message *tg.Message
+	)
+	if err := retryMetadata(ctx, i.pool, func() error {
+		var rerr error
+		from, rerr = i.manager.FromInputPeer(ctx, peer)
+		return rerr
+	}); err != nil {
 		i.err = errors.Wrap(err, "resolve from input peer")
 		return false, false
 	}
-	message, err := tutil.GetSingleMessage(ctx, i.pool.Default(ctx), peer, msg)
-	if err != nil {
+	if err := retryMetadata(ctx, i.pool, func() error {
+		var rerr error
+		message, rerr = tutil.GetSingleMessage(ctx, i.pool.Default(ctx), peer, msg)
+		return rerr
+	}); err != nil {
 		// Check if the error is due to a deleted message
 		if errors.Is(err, tutil.ErrMessageDeleted) {
 			logctx.From(ctx).Info("Message may be deleted, skipping",
@@ -280,18 +400,6 @@ func (i *iter) processSingle(ctx context.Context, message *tg.Message, from peer
 	filename := fmt.Sprintf("%s%s", toName.String(), tempExt)
 	path := filepath.Join(i.opts.Dir, filename)
 
-	// #113. If path contains dirs, create it. So now we support nested dirs.
-	if err = os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		i.err = errors.Wrap(err, "create dir")
-		return false, false
-	}
-
-	to, err := os.Create(path)
-	if err != nil {
-		i.err = errors.Wrap(err, "create file")
-		return false, false
-	}
-
 	i.elem <- &iterElem{
 		id:         int(i.counter.Inc()),
 		logicalPos: logicalPos,
@@ -300,18 +408,22 @@ func (i *iter) processSingle(ctx context.Context, message *tg.Message, from peer
 		fromMsg: message,
 		file:    item,
 
-		to: to,
-
-		opts:      i.opts,
-		shortEdge: selected.shortEdge,
+		tmpPath: path,
+		pool:    i.pool,
+		media:   i.media,
+		opts:    i.opts,
 	}
 
 	return true, false
 }
 
 func (i *iter) processGrouped(ctx context.Context, message *tg.Message, from peers.Peer, startLogicalPos int) (bool, bool) {
-	grouped, err := tutil.GetGroupedMessages(ctx, i.pool.Default(ctx), from.InputPeer(), message)
-	if err != nil {
+	var grouped []*tg.Message
+	if err := retryMetadata(ctx, i.pool, func() error {
+		var rerr error
+		grouped, rerr = tutil.GetGroupedMessages(ctx, i.pool.Default(ctx), from.InputPeer(), message)
+		return rerr
+	}); err != nil {
 		i.err = errors.Wrapf(err, "resolve grouped message %d/%d", from.ID(), message.ID)
 		return false, false
 	}

@@ -40,11 +40,9 @@ func TestIterSchedulesAlbumMembersOnce(t *testing.T) {
 			require.NoError(t, err)
 			it.SetFinished(tc.finished)
 
-			// Keep every output open while scheduling, as concurrent downloads can.
 			var scheduled []int
 			for it.Next(context.Background()) {
 				elem := it.Value().(*iterElem)
-				t.Cleanup(func() { _ = elem.to.Close() })
 				scheduled = append(scheduled, elem.fromMsg.ID)
 			}
 			require.NoError(t, it.Err())

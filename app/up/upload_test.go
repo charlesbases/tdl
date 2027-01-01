@@ -169,6 +169,18 @@ func TestUploadContinuesAfterSendFailure(t *testing.T) {
 	require.Equal(t, "b", rpc.singles[1].Message)
 }
 
+func TestSingleUploadFailureMarksErroredAndKeepsFile(t *testing.T) {
+	files := uploadFiles(t, "a.jpg")
+	writer := &uploadWriter{Writer: pw.NewWriter()}
+	rpc := &uploadRPC{sendErr: errors.New("MEDIA_INVALID")}
+
+	require.NoError(t, runUpload(t, files, Options{Group: false, Remove: true}, rpc, writer))
+	require.Len(t, writer.trackers, 1)
+	require.True(t, writer.trackers[0].IsDone())
+	require.True(t, writer.trackers[0].IsErrored())
+	require.FileExists(t, files[0].File)
+}
+
 func uploadFiles(t *testing.T, names ...string) []*File {
 	t.Helper()
 

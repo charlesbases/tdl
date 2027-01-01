@@ -69,6 +69,7 @@ func Desktop(ctx context.Context, opts Options) error {
 		return err
 	}
 
+	_ = kvd.Delete(ctx, key.Account())
 	loader := &session.Loader{Storage: storage.NewSession(kvd, true)}
 	if err = loader.Save(ctx, data); err != nil {
 		return err
@@ -77,6 +78,10 @@ func Desktop(ctx context.Context, opts Options) error {
 	if err = kvd.Set(ctx, key.App(), []byte(tclient.AppDesktop)); err != nil {
 		return err
 	}
+	saveAccount(ctx, kvd, AccountInfo{
+		ID:        int64(infoMap[acc].Authorization.UserID),
+		LoginType: TypeDesktop.String(),
+	})
 
 	color.Green("Import %s successfully to '%s' namespace!", acc, ns)
 

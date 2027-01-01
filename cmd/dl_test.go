@@ -25,6 +25,7 @@ func TestDownloadQualityHelp(t *testing.T) {
 	}
 	require.Nil(t, root.Flags().Lookup("video-quality"))
 	require.Nil(t, root.PersistentFlags().Lookup("video-quality"))
+	require.Equal(t, "0s", root.PersistentFlags().Lookup("reconnect-timeout").DefValue)
 
 	for _, args := range [][]string{{"dl", "--help"}, {"dl", "-h"}} {
 		output.Reset()

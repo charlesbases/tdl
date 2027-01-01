@@ -61,8 +61,7 @@ func TestIterExtensionFilters(t *testing.T) {
 			require.Equal(t, !tt.wantSkip, ok)
 			if ok {
 				elem := it.Value().(*iterElem)
-				require.NoError(t, elem.to.Close())
-				assert.Equal(t, tt.filename+tempExt, filepath.Base(elem.to.Name()))
+				assert.Equal(t, tt.filename+tempExt, filepath.Base(elem.tmpPath))
 			}
 		})
 	}

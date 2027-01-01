@@ -16,14 +16,14 @@ import (
 )
 
 type recovery struct {
-	ctx     context.Context
-	backoff backoff.BackOff
+	ctx        context.Context
+	newBackoff func() backoff.BackOff
 }
 
-func New(ctx context.Context, backoff backoff.BackOff) telegram.Middleware {
+func New(ctx context.Context, newBackoff func() backoff.BackOff) telegram.Middleware {
 	return &recovery{
-		ctx:     ctx,
-		backoff: backoff,
+		ctx:        ctx,
+		newBackoff: newBackoff,
 	}
 }
 
@@ -31,9 +31,19 @@ func (r *recovery) Handle(next tg.Invoker) telegram.InvokeFunc {
 	return func(ctx context.Context, input bin.Encoder, output bin.Decoder) error {
 		log := logctx.From(r.ctx)
 
+		// 绑定调用 ctx 与客户端根 ctx，任一取消都立刻唤醒退避等待，不额外起协程。
+		callCtx, cancel := context.WithCancel(ctx)
+		stop := context.AfterFunc(r.ctx, cancel)
+		defer func() {
+			stop()
+			cancel()
+		}()
+
+		b := backoff.WithContext(r.newBackoff(), callCtx)
+
 		return backoff.RetryNotify(func() error {
-			if err := next.Invoke(ctx, input, output); err != nil {
-				if r.shouldRecover(ctx, err) {
+			if err := next.Invoke(callCtx, input, output); err != nil {
+				if r.shouldRecover(callCtx, err) {
 					return errors.Wrap(err, "recover")
 				}
 
@@ -41,23 +51,21 @@ func (r *recovery) Handle(next tg.Invoker) telegram.InvokeFunc {
 			}
 
 			return nil
-		}, r.backoff, func(err error, duration time.Duration) {
+		}, b, func(err error, duration time.Duration) {
 			log.Debug("Wait for connection recovery", zap.Error(err), zap.Duration("duration", duration))
 		})
 	}
 }
 
 func (r *recovery) shouldRecover(ctx context.Context, err error) bool {
-	// context in recovery is used to stop recovery process by external os signal, otherwise we will wait till max retries when user press ctrl+c
-	select {
-	case <-r.ctx.Done():
+	if ctx.Err() != nil {
 		return false
-	case <-ctx.Done():
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false
-	default:
 	}
 
-	// we try recover when encountered any error that is not telegram business error
+	// 仅对非 Telegram 业务错误进行连接恢复重试。
 	_, ok := tgerr.As(err)
 
 	return !ok

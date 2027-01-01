@@ -9,6 +9,7 @@ import (
 	"github.com/go-faster/errors"
 	"github.com/gotd/contrib/clock"
 	"github.com/gotd/contrib/middleware/floodwait"
+	"github.com/gotd/log/logzap"
 	tdclock "github.com/gotd/td/clock"
 	"github.com/gotd/td/exchange"
 	"github.com/gotd/td/telegram"
@@ -68,7 +69,7 @@ func New(ctx context.Context, o Options) (*telegram.Client, error) {
 			Dial: dialer,
 		}),
 		ReconnectionBackoff: func() backoff.BackOff {
-			return newBackoff(o.ReconnectTimeout)
+			return newReconnectBackoff(o.ReconnectTimeout)
 		},
 		DC:             DC,
 		DCList:         DCList,
@@ -81,27 +82,65 @@ func New(ctx context.Context, o Options) (*telegram.Client, error) {
 		DialTimeout:    10 * time.Second,
 		Middlewares:    append(NewDefaultMiddlewares(ctx, o.ReconnectTimeout), o.Middlewares...),
 		Clock:          tclock,
-		Logger:         logctx.From(ctx).Named("td"),
+		Logger:         logzap.New(logctx.From(ctx).Named("td")),
 	}
 
 	return telegram.NewClient(o.AppID, o.AppHash, opts), nil
 }
 
+const defaultRecoveryTimeout = 15 * time.Second
+
 func NewDefaultMiddlewares(ctx context.Context, timeout time.Duration) []telegram.Middleware {
+	// 单次 RPC 恢复时间上限收束在 15s 内，避免节点切换或断网时在中间件长时间无声退避，
+	// 尽快交回上层触发 DC 连接池重建与卡顿状态展示。
+	recoveryTimeout := timeout
+	if recoveryTimeout == 0 || recoveryTimeout > defaultRecoveryTimeout {
+		recoveryTimeout = defaultRecoveryTimeout
+	}
+
 	return []telegram.Middleware{
-		recovery.New(ctx, newBackoff(timeout)),
+		recovery.New(ctx, func() backoff.BackOff {
+			return newBackoff(recoveryTimeout)
+		}),
 		retry.New(5),
 		floodwait.NewSimpleWaiter(),
 	}
 }
 
-func newBackoff(timeout time.Duration) backoff.BackOff {
+func newBackoff(timeout time.Duration) *backoff.ExponentialBackOff {
 	b := backoff.NewExponentialBackOff()
 
 	b.Multiplier = 1.1
 	b.MaxElapsedTime = timeout
 	b.MaxInterval = 10 * time.Second
 	return b
+}
+
+// reconnectBackoff delays starting ExponentialBackOff's MaxElapsedTime clock until
+// the first NextBackOff call after Reset so healthy uptime never exhausts ReconnectTimeout.
+type reconnectBackoff struct {
+	inner *backoff.ExponentialBackOff
+	armed bool
+}
+
+func newReconnectBackoff(timeout time.Duration) backoff.BackOff {
+	return &reconnectBackoff{
+		inner: newBackoff(timeout),
+		armed: true,
+	}
+}
+
+func (r *reconnectBackoff) Reset() {
+	r.armed = true
+	r.inner.Reset()
+}
+
+func (r *reconnectBackoff) NextBackOff() time.Duration {
+	if r.armed {
+		r.armed = false
+		r.inner.Reset()
+	}
+	return r.inner.NextBackOff()
 }
 
 func RunWithAuth(ctx context.Context, client *telegram.Client, f func(ctx context.Context) error) error {

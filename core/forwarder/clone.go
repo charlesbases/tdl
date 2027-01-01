@@ -50,7 +50,7 @@ func (f *Forwarder) cloneMedia(ctx context.Context, opts cloneOptions, dryRun bo
 
 	_, err = downloader.NewDownloader().
 		WithPartSize(tdownloader.MaxPartSize).
-		Download(f.opts.Pool.Client(ctx, opts.media.DC), opts.media.InputFileLoc).
+		Download(f.opts.Pool.FileClient(ctx, opts.media.DC), opts.media.InputFileLoc).
 		WithThreads(threads).
 		Parallel(ctx, writeAt{
 			f:    temp,
