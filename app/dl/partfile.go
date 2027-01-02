@@ -46,7 +46,7 @@ type partTarget struct {
 	closeErr  error
 }
 
-func openPartTarget(tmpPath string, meta partMeta, restart bool) (*partTarget, error) {
+func openPartTarget(tmpPath string, meta partMeta, restart, preallocate bool) (*partTarget, error) {
 	// 元数据未知大小或 0 字节文件直接覆盖创建，不写入分片位图文件。
 	if meta.FileSize <= 0 || meta.PartSize <= 0 {
 		_ = os.Remove(partMetaPath(tmpPath))
@@ -82,6 +82,13 @@ func openPartTarget(tmpPath string, meta partMeta, restart bool) (*partTarget, e
 		return nil, errors.Wrap(err, "create temp file")
 	}
 
+	if preallocate {
+		if err := tmpFile.Truncate(meta.FileSize); err != nil {
+			_ = tmpFile.Close()
+			return nil, errors.Wrap(err, "preallocate temp file")
+		}
+	}
+
 	partFile, err := os.OpenFile(metaPath, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o644)
 	if err != nil {
 		_ = tmpFile.Close()
@@ -103,6 +110,11 @@ func openPartTarget(tmpPath string, meta partMeta, restart bool) (*partTarget, e
 
 func (t *partTarget) WriteAt(p []byte, off int64) (int, error) {
 	return t.tmpFile.WriteAt(p, off)
+}
+
+// ConcurrentWriterAt reports that underlying *os.File.WriteAt supports lock-free concurrent non-overlapping writes.
+func (t *partTarget) ConcurrentWriterAt() bool {
+	return true
 }
 
 func (t *partTarget) ChunkState() downloader.ChunkState {

@@ -216,6 +216,14 @@ loop:
 	return nil
 }
 
+// IterHistory exposes paginated message iteration for reuse by streaming commands such as scan.
+func IterHistory(ctx context.Context, q messages.Query, typ ExportType, input []int) iter.Seq2[tg.NotEmptyMessage, error] {
+	return exportHistory(ctx, q, ExportOptions{
+		Type:  typ,
+		Input: input,
+	})
+}
+
 func exportHistory(ctx context.Context, q messages.Query, opts ExportOptions) iter.Seq2[tg.NotEmptyMessage, error] {
 	req := messages.Request{Limit: 100}
 	switch opts.Type {

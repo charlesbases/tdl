@@ -6,6 +6,7 @@ import (
 	"os"
 	"reflect"
 	"strings"
+	"time"
 
 	"github.com/expr-lang/expr"
 	"github.com/expr-lang/expr/vm"
@@ -14,7 +15,6 @@ import (
 	"github.com/gotd/td/telegram/peers"
 	"github.com/gotd/td/tg"
 	pw "github.com/jedib0t/go-pretty/v6/progress"
-	"github.com/spf13/viper"
 	"go.uber.org/multierr"
 
 	"github.com/iyear/tdl/app/internal/tctx"
@@ -23,7 +23,6 @@ import (
 	"github.com/iyear/tdl/core/storage"
 	"github.com/iyear/tdl/core/tclient"
 	"github.com/iyear/tdl/core/util/tutil"
-	"github.com/iyear/tdl/pkg/consts"
 	"github.com/iyear/tdl/pkg/prog"
 	"github.com/iyear/tdl/pkg/texpr"
 	"github.com/iyear/tdl/pkg/tmessage"
@@ -40,6 +39,13 @@ type Options struct {
 	Desc   bool
 
 	Continue, Restart bool
+
+	// runtime transfer parameters injected by caller
+	PoolSize          int
+	Threads           int
+	Delay             time.Duration
+	ReconnectTimeout  time.Duration
+	DisableProgressPS bool
 }
 
 func Run(ctx context.Context, c *telegram.Client, kvd storage.Storage, opts Options) (rerr error) {
@@ -58,8 +64,8 @@ func Run(ctx context.Context, c *telegram.Client, kvd storage.Storage, opts Opti
 	ctx = tctx.WithKV(ctx, kvd)
 
 	pool := dcpool.NewPool(c,
-		int64(viper.GetInt(consts.FlagPoolSize)),
-		tclient.NewDefaultMiddlewares(ctx, viper.GetDuration(consts.FlagReconnectTimeout))...)
+		int64(opts.PoolSize),
+		tclient.NewDefaultMiddlewares(ctx, opts.ReconnectTimeout)...)
 	defer multierr.AppendInvoke(&rerr, multierr.Close(pool))
 
 	ctx = tctx.WithPool(ctx, pool)
@@ -92,11 +98,15 @@ func Run(ctx context.Context, c *telegram.Client, kvd storage.Storage, opts Opti
 		silent:  opts.Silent,
 		dryRun:  opts.DryRun,
 		grouped: !opts.Single,
-		delay:   viper.GetDuration(consts.FlagDelay),
+		delay:   opts.Delay,
+	}
+	threads := opts.Threads
+	if threads <= 0 {
+		threads = 4
 	}
 	fwOpts := forwarder.Options{
 		Pool:    pool,
-		Threads: viper.GetInt(consts.FlagThreads),
+		Threads: threads,
 	}
 	if !opts.DryRun && total > 0 {
 		checkpointKey := forwardResumeKey(iterOpts, target)
@@ -116,7 +126,7 @@ func Run(ctx context.Context, c *telegram.Client, kvd storage.Storage, opts Opti
 
 	fwProgress := prog.New(pw.FormatNumber)
 	fwProgress.SetNumTrackersExpected(total)
-	if !viper.GetBool(consts.FlagDisableProgressPS) {
+	if !opts.DisableProgressPS {
 		prog.EnablePS(ctx, fwProgress)
 	}
 
@@ -168,49 +178,39 @@ func collectDialogs(ctx context.Context, input []string, desc bool) ([]*tmessage
 // resolveDest compiles the destination and returns the resolved peer for a direct CHAT argument.
 func resolveDest(ctx context.Context, manager *peers.Manager, input string) (*vm.Program, tg.InputPeerClass, error) {
 	compile := func(i string, peer tg.InputPeerClass) (*vm.Program, tg.InputPeerClass, error) {
-		// we pass empty peer and message to enable type checking
 		program, err := expr.Compile(i, expr.Env(exprEnv(nil, nil)))
 		return program, peer, err
 	}
 
-	// default
 	if input == "" {
 		return compile(`""`, nil)
 	}
 
-	// file
 	if exp, err := os.ReadFile(input); err == nil {
 		return compile(string(exp), nil)
 	}
 
-	// chat
 	if peer, err := tutil.GetInputPeer(ctx, manager, input); err == nil {
-		// convert to const string
 		return compile(fmt.Sprintf(`"%s"`, input), peer.InputPeer())
 	}
 
-	// text
 	return compile(input, nil)
 }
 
-// resolveEdit returns nil if input is empty, otherwise it returns a vm.Program. It can be a text or a file based on expression engine.
+// resolveEdit returns nil if input is empty, otherwise it returns a vm.Program.
 func resolveEdit(input string) (*vm.Program, error) {
 	compile := func(i string) (*vm.Program, error) {
-		// we pass empty peer and message to enable type checking
 		return expr.Compile(i, expr.Env(exprEnv(nil, nil)), expr.AsKind(reflect.String))
 	}
 
-	// no edit, nil program
 	if input == "" {
 		return nil, nil
 	}
 
-	// file
 	if exp, err := os.ReadFile(input); err == nil {
 		return compile(string(exp))
 	}
 
-	// text
 	return compile(input)
 }
 

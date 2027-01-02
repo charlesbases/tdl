@@ -6,7 +6,7 @@ import (
 	"github.com/iyear/tdl/app/update"
 )
 
-func NewUpdate() *cobra.Command {
+func NewUpdate(rt *Runtime) *cobra.Command {
 	var opts update.Options
 
 	cmd := &cobra.Command{
@@ -23,6 +23,7 @@ Examples:
   tdl update --version v0.20.4   # install an exact release
   tdl update --force             # reinstall / allow downgrade`,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			opts.Proxy = rt.cfg.Proxy
 			return update.Run(cmd.Context(), opts)
 		},
 	}

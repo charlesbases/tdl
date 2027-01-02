@@ -4,7 +4,7 @@ import (
 	"container/heap"
 	"context"
 	"io"
-	"strings"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -19,6 +19,7 @@ import (
 
 	"github.com/iyear/tdl/core/dcpool"
 	"github.com/iyear/tdl/core/logctx"
+	"github.com/iyear/tdl/core/transport"
 	"github.com/iyear/tdl/core/util/tutil"
 )
 
@@ -140,7 +141,7 @@ func (d *Downloader) download(ctx context.Context, elem Elem) (rerr error) {
 		}()
 	}
 
-	safeWriter := syncio.NewWriterAt(writer)
+	safeWriter := wrapWriterAt(writer)
 	totalSize := elem.File().Size()
 
 	// 已知总大小时按分片调度，支持进程内失败分片精准重试与跨重启断点续传。
@@ -173,6 +174,7 @@ func (d *Downloader) downloadChunked(
 		d.opts.Progress.OnDownload(elem, ProgressState{
 			Downloaded: initial,
 			Total:      totalSize,
+			Resumed:    true,
 		})
 	}
 	if sched.allDone() {
@@ -267,14 +269,14 @@ func (d *Downloader) downloadChunked(
 				}
 
 				// DC 迁移直接切换目标 DC 重试该分片，不计入卡顿失败。
-				if migrateDC, migrated := fileMigrateDC(fetchErr); migrated && migrateDC != curDC {
+				if migrateDC, migrated := transport.FileMigrateDC(fetchErr); migrated && migrateDC != curDC {
 					dc.Store(int64(migrateDC))
 					sched.requeue(idx)
 					continue
 				}
 
 				// FILE_REFERENCE 过期时多线程串行刷新一次，避免惊群重拉消息。
-				if isFileReferenceError(fetchErr) {
+				if transport.IsFileReferenceError(fetchErr) {
 					if rerr := d.refreshElem(fileCtx, elem, &refreshMu, &refreshEpoch, epoch); rerr == nil {
 						sched.requeue(idx)
 						continue
@@ -300,8 +302,8 @@ func (d *Downloader) downloadChunked(
 					return
 				}
 
-				if shouldResetDC(fetchErr, state.Attempt) && d.opts.Pool.ResetDC(curDC) {
-					logctx.From(ctx).Info("Reset DC pool after transport error",
+				if transport.ShouldResetDC(fetchErr, state.Attempt) && d.opts.Pool.ResetFileDC(curDC) {
+					logctx.From(ctx).Info("Reset file DC pool after transport error",
 						zap.Int("dc", curDC),
 						zap.Int("attempt", state.Attempt),
 						zap.Error(fetchErr),
@@ -317,7 +319,7 @@ func (d *Downloader) downloadChunked(
 					zap.Error(fetchErr),
 				)
 
-				if err := sleepCtx(fileCtx, waitDur); err != nil {
+				if err := transport.Sleep(fileCtx, waitDur); err != nil {
 					return
 				}
 			}
@@ -384,11 +386,11 @@ func (d *Downloader) downloadStream(ctx context.Context, elem Elem, writer io.Wr
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if migrateDC, migrated := fileMigrateDC(fetchErr); migrated && migrateDC != dc {
+		if migrateDC, migrated := transport.FileMigrateDC(fetchErr); migrated && migrateDC != dc {
 			dc = migrateDC
 			continue
 		}
-		if isFileReferenceError(fetchErr) {
+		if transport.IsFileReferenceError(fetchErr) {
 			if rerr := d.refreshElem(ctx, elem, &refreshMu, &refreshEpoch, epoch); rerr != nil {
 				if ctx.Err() != nil {
 					return ctx.Err()
@@ -409,15 +411,15 @@ func (d *Downloader) downloadStream(ctx context.Context, elem Elem, writer io.Wr
 		if retryErr != nil {
 			return retryErr
 		}
-		if shouldResetDC(fetchErr, state.Attempt) && d.opts.Pool.ResetDC(dc) {
-			logctx.From(ctx).Info("Reset DC pool after transport error",
+		if transport.ShouldResetDC(fetchErr, state.Attempt) && d.opts.Pool.ResetFileDC(dc) {
+			logctx.From(ctx).Info("Reset file DC pool after transport error",
 				zap.Int("dc", dc),
 				zap.Int("attempt", state.Attempt),
 				zap.Error(fetchErr),
 			)
 		}
 		d.notifyRetry(elem, state)
-		if err := sleepCtx(ctx, waitDur); err != nil {
+		if err := transport.Sleep(ctx, waitDur); err != nil {
 			return err
 		}
 	}
@@ -489,95 +491,27 @@ func (d *Downloader) notifyRetry(elem Elem, state RetryState) {
 	}
 }
 
-func fileMigrateDC(err error) (int, bool) {
-	rpcErr, ok := tgerr.AsType(err, "FILE_MIGRATE")
-	if !ok || rpcErr.Argument <= 0 {
-		return 0, false
-	}
-	return rpcErr.Argument, true
+type concurrentWriterAt interface {
+	ConcurrentWriterAt() bool
 }
 
-func isFileReferenceError(err error) bool {
-	rpcErr, ok := tgerr.As(err)
-	return ok && strings.HasPrefix(rpcErr.Type, "FILE_REFERENCE_")
-}
-
-// shouldResetDC reports whether err indicates a blackholed, timed-out, or degraded
-// connection pool (e.g. after proxy node switching). Single-chunk timeouts reset
-// immediately; other transient transport blips require consecutive failures so routine
-// single-connection closes by Telegram do not disrupt sibling streams.
-func shouldResetDC(err error, attempt int) bool {
-	if errors.Is(err, context.DeadlineExceeded) {
-		return true
+// wrapWriterAt avoids serializing concurrent non-overlapping WriteAt calls when the target
+// is an *os.File (thread-safe pwrite/OVERLAPPED WriteFile) or explicitly declares concurrency safety.
+func wrapWriterAt(w io.WriterAt) io.WriterAt {
+	if _, ok := w.(*os.File); ok {
+		return w
 	}
-	if attempt < 2 {
-		return false
+	if cw, ok := w.(concurrentWriterAt); ok && cw.ConcurrentWriterAt() {
+		return w
 	}
-	rpcErr, ok := tgerr.As(err)
-	if !ok {
-		return true
-	}
-	return rpcErr.IsOneOf(
-		"CONNECTION_LAYER_INVALID",
-		"CONNECTION_NOT_INITED",
-		"TIMEOUT",
-		"Timedout",
-	)
+	return syncio.NewWriterAt(w)
 }
 
 func isPermanentError(err error) bool {
-	if err == nil {
-		return false
-	}
-	if errors.Is(err, tutil.ErrMessageDeleted) || errors.Is(err, errCannotRefresh) {
+	if errors.Is(err, errCannotRefresh) {
 		return true
 	}
-
-	rpcErr, ok := tgerr.As(err)
-	if !ok {
-		// 非 Telegram 业务错误（EOF、连接断开、代理错误、单分片超时等）均可重试。
-		return false
-	}
-
-	if rpcErr.Code >= 500 || rpcErr.Code == -503 || rpcErr.Code == 420 {
-		return false
-	}
-	if rpcErr.IsType("FLOOD_WAIT") || rpcErr.IsType("FLOOD_PREMIUM_WAIT") || rpcErr.IsType("FILE_MIGRATE") {
-		return false
-	}
-	if strings.HasPrefix(rpcErr.Type, "FILE_REFERENCE_") {
-		return false
-	}
-
-	switch rpcErr.Type {
-	case "CONNECTION_LAYER_INVALID",
-		"CONNECTION_NOT_INITED",
-		"TIMEOUT",
-		"Timedout",
-		"RPC_CALL_FAIL",
-		"RPC_MCGET_FAIL",
-		"WORKER_BUSY_TOO_LONG_RETRY",
-		"No workers running",
-		"memory limit exit":
-		return false
-	}
-
-	return true
-}
-
-func sleepCtx(ctx context.Context, d time.Duration) error {
-	if d <= 0 {
-		return ctx.Err()
-	}
-	timer := time.NewTimer(d)
-	defer timer.Stop()
-
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-timer.C:
-		return nil
-	}
+	return transport.IsPermanentRPCError(err)
 }
 
 // retryGate coordinates bounded exponential backoff across workers of a single file
@@ -618,7 +552,7 @@ func (g *retryGate) waitIfCooling(ctx context.Context) error {
 	if wait <= 0 {
 		return nil
 	}
-	return sleepCtx(ctx, wait)
+	return transport.Sleep(ctx, wait)
 }
 
 func (g *retryGate) onFailure(err error) (time.Duration, RetryState, error) {

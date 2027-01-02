@@ -174,6 +174,93 @@ func FileExists(msg tg.MessageClass) bool {
 	}
 }
 
+// MaxMessagesBatchSize is the Telegram MTProto per-RPC limit for messages.getMessages / channels.getMessages.
+const MaxMessagesBatchSize = 100
+
+// GetMessagesBatch fetches up to MaxMessagesBatchSize messages for peer in a single RPC.
+// Missing or empty messages are omitted from the returned map and treated as deleted by callers.
+func GetMessagesBatch(ctx context.Context, c *tg.Client, peer tg.InputPeerClass, msgIDs []int) (map[int]*tg.Message, error) {
+	result := make(map[int]*tg.Message, len(msgIDs))
+	if len(msgIDs) == 0 {
+		return result, nil
+	}
+
+	seen := make(map[int]struct{}, len(msgIDs))
+	inputIDs := make([]tg.InputMessageClass, 0, len(msgIDs))
+	for _, id := range msgIDs {
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		inputIDs = append(inputIDs, &tg.InputMessageID{ID: id})
+	}
+
+	var (
+		res tg.MessagesMessagesClass
+		err error
+	)
+	switch p := peer.(type) {
+	case *tg.InputPeerChannel:
+		res, err = c.ChannelsGetMessages(ctx, &tg.ChannelsGetMessagesRequest{
+			Channel: &tg.InputChannel{
+				ChannelID:  p.ChannelID,
+				AccessHash: p.AccessHash,
+			},
+			ID: inputIDs,
+		})
+	default:
+		res, err = c.MessagesGetMessages(ctx, inputIDs)
+	}
+	if err != nil {
+		return nil, errors.Wrap(err, "get messages batch")
+	}
+
+	var raw []tg.MessageClass
+	switch m := res.(type) {
+	case *tg.MessagesMessages:
+		raw = m.Messages
+	case *tg.MessagesMessagesSlice:
+		raw = m.Messages
+	case *tg.MessagesChannelMessages:
+		raw = m.Messages
+	case *tg.MessagesMessagesNotModified:
+		return result, nil
+	default:
+		return nil, errors.Errorf("unexpected messages response type %T", res)
+	}
+
+	for _, item := range raw {
+		msg, ok := item.(*tg.Message)
+		if !ok {
+			continue
+		}
+		if !messageMatchesPeer(msg, peer) {
+			continue
+		}
+		result[msg.ID] = msg
+	}
+	return result, nil
+}
+
+func messageMatchesPeer(msg *tg.Message, peer tg.InputPeerClass) bool {
+	if msg.PeerID == nil {
+		return true
+	}
+	switch p := peer.(type) {
+	case *tg.InputPeerChannel:
+		pc, ok := msg.PeerID.(*tg.PeerChannel)
+		return ok && pc.ChannelID == p.ChannelID
+	case *tg.InputPeerChat:
+		pc, ok := msg.PeerID.(*tg.PeerChat)
+		return ok && pc.ChatID == p.ChatID
+	case *tg.InputPeerUser:
+		pu, ok := msg.PeerID.(*tg.PeerUser)
+		return ok && pu.UserID == p.UserID
+	default:
+		return true
+	}
+}
+
 func GetSingleMessage(ctx context.Context, c *tg.Client, peer tg.InputPeerClass, msg int) (*tg.Message, error) {
 	it := query.Messages(c).
 		GetHistory(peer).OffsetID(msg + 1).

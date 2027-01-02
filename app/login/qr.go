@@ -14,16 +14,14 @@ import (
 	"github.com/gotd/td/tgerr"
 	"github.com/jedib0t/go-pretty/v6/text"
 	"github.com/skip2/go-qrcode"
-	"github.com/spf13/viper"
 
-	"github.com/iyear/tdl/pkg/consts"
 	"github.com/iyear/tdl/pkg/key"
 	"github.com/iyear/tdl/pkg/kv"
 	"github.com/iyear/tdl/pkg/tclient"
 )
 
-func QR(ctx context.Context) error {
-	kvd, err := kv.From(ctx).Open(viper.GetString(consts.FlagNamespace))
+func QR(ctx context.Context, stg kv.Storage, opts Options) error {
+	kvd, err := stg.Open(opts.Namespace)
 	if err != nil {
 		return errors.Wrap(err, "open kv")
 	}
@@ -38,9 +36,9 @@ func QR(ctx context.Context) error {
 
 	c, err := tclient.New(ctx, tclient.Options{
 		KV:               kvd,
-		Proxy:            viper.GetString(consts.FlagProxy),
-		NTP:              viper.GetString(consts.FlagNTP),
-		ReconnectTimeout: viper.GetDuration(consts.FlagReconnectTimeout),
+		Proxy:            opts.Proxy,
+		NTP:              opts.NTP,
+		ReconnectTimeout: opts.ReconnectTimeout,
 		UpdateHandler:    d,
 	}, true)
 	if err != nil {

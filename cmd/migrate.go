@@ -11,7 +11,7 @@ import (
 	"github.com/iyear/tdl/pkg/kv"
 )
 
-func NewBackup() *cobra.Command {
+func NewBackup(rt *Runtime) *cobra.Command {
 	var dst string
 
 	cmd := &cobra.Command{
@@ -19,11 +19,15 @@ func NewBackup() *cobra.Command {
 		Short:   "Backup your data",
 		GroupID: groupAccount.ID,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			stg, err := rt.OpenStorage(true)
+			if err != nil {
+				return err
+			}
 			if dst == "" {
 				dst = fmt.Sprintf("%s.backup.tdl", time.Now().Format("2006-01-02-15_04_05"))
 			}
 
-			return migrate.Backup(cmd.Context(), dst)
+			return migrate.Backup(cmd.Context(), stg, dst)
 		},
 	}
 
@@ -32,7 +36,7 @@ func NewBackup() *cobra.Command {
 	return cmd
 }
 
-func NewRecover() *cobra.Command {
+func NewRecover(rt *Runtime) *cobra.Command {
 	var file string
 
 	cmd := &cobra.Command{
@@ -40,7 +44,11 @@ func NewRecover() *cobra.Command {
 		Short:   "Recover your data",
 		GroupID: groupAccount.ID,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return migrate.Recover(cmd.Context(), file)
+			stg, err := rt.OpenStorage(true)
+			if err != nil {
+				return err
+			}
+			return migrate.Recover(cmd.Context(), stg, file)
 		},
 	}
 
@@ -48,14 +56,13 @@ func NewRecover() *cobra.Command {
 
 	cmd.Flags().StringVarP(&file, fileFlag, "f", "", "backup file path")
 
-	// completion and validation
 	_ = cmd.RegisterFlagCompletionFunc(fileFlag, completeExtFiles("tdl"))
 	_ = cmd.MarkFlagRequired(fileFlag)
 
 	return cmd
 }
 
-func NewMigrate() *cobra.Command {
+func NewMigrate(rt *Runtime) *cobra.Command {
 	var to map[string]string
 
 	cmd := &cobra.Command{
@@ -63,7 +70,11 @@ func NewMigrate() *cobra.Command {
 		Short:   "Migrate your current data to another storage",
 		GroupID: groupAccount.ID,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return migrate.Migrate(cmd.Context(), to)
+			stg, err := rt.OpenStorage(true)
+			if err != nil {
+				return err
+			}
+			return migrate.Migrate(cmd.Context(), stg, to)
 		},
 	}
 

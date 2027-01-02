@@ -1,6 +1,7 @@
 package kv
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"sync"
@@ -19,9 +20,10 @@ func init() {
 }
 
 type bolt struct {
-	path string
-	dbs  map[string]*bbolt.DB
-	mu   *sync.Mutex
+	path  string
+	dbs   map[string]*bbolt.DB
+	roDBs map[string]*bbolt.DB
+	mu    *sync.Mutex
 }
 
 func newBolt(opts map[string]any) (*bolt, error) {
@@ -38,14 +40,11 @@ func newBolt(opts map[string]any) (*bolt, error) {
 		return nil, errors.Wrap(err, "validate options")
 	}
 
-	if err := os.MkdirAll(o.Path, 0o755); err != nil {
-		return nil, errors.Wrap(err, "create dir")
-	}
-
 	return &bolt{
-		path: o.Path,
-		dbs:  make(map[string]*bbolt.DB),
-		mu:   &sync.Mutex{},
+		path:  o.Path,
+		dbs:   make(map[string]*bbolt.DB),
+		roDBs: make(map[string]*bbolt.DB),
+		mu:    &sync.Mutex{},
 	}, nil
 }
 
@@ -66,8 +65,13 @@ func (b *bolt) MigrateTo() (Meta, error) {
 		}
 
 		return db.db.View(func(tx *bbolt.Tx) error {
-			return tx.Bucket(db.ns).ForEach(func(k, v []byte) error {
-				meta[ns][string(k)] = v
+			bk := tx.Bucket(db.ns)
+			if bk == nil {
+				return nil
+			}
+			return bk.ForEach(func(k, v []byte) error {
+				// 拷贝 bbolt 事务内 mmap 切片，避免事务关闭后悬空引用。
+				meta[ns][string(k)] = bytes.Clone(v)
 				return nil
 			})
 		})
@@ -117,6 +121,9 @@ func (b *bolt) Namespaces() ([]string, error) {
 }
 
 func (b *bolt) walk(fn func(path string) error) error {
+	if _, err := os.Stat(b.path); errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
 	return filepath.Walk(b.path, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
 			return errors.Wrap(err, "walk")
@@ -133,6 +140,35 @@ func (b *bolt) Open(ns string) (storage.Storage, error) {
 	return b.open(ns)
 }
 
+func (b *bolt) OpenReadOnly(ns string) (storage.Storage, error) {
+	if ns == "" {
+		return nil, errors.New("namespace is required")
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	if db, ok := b.dbs[ns]; ok {
+		return &readOnlyBoltKV{db: db, ns: []byte(ns)}, nil
+	}
+	if db, ok := b.roDBs[ns]; ok {
+		return &readOnlyBoltKV{db: db, ns: []byte(ns)}, nil
+	}
+
+	dbPath := filepath.Join(b.path, ns)
+	if _, err := os.Stat(dbPath); errors.Is(err, os.ErrNotExist) {
+		return emptyReadOnlyKV{}, nil
+	}
+
+	roOpts := *boltOptions
+	roOpts.ReadOnly = true
+	db, err := bbolt.Open(dbPath, 0o600, &roOpts)
+	if err != nil {
+		return nil, errors.Wrap(err, "open db read-only")
+	}
+	b.roDBs[ns] = db
+	return &readOnlyBoltKV{db: db, ns: []byte(ns)}, nil
+}
+
 func (b *bolt) open(ns string) (*legacyKV, error) {
 	if ns == "" {
 		return nil, errors.New("namespace is required")
@@ -143,6 +179,15 @@ func (b *bolt) open(ns string) (*legacyKV, error) {
 	if db, ok := b.dbs[ns]; ok {
 		return &legacyKV{db: db, ns: []byte(ns)}, nil
 	}
+	// 同一进程从只读升级为读写时先关闭只读句柄，避免同进程持有只读锁阻挡读写打开。
+	if ro, ok := b.roDBs[ns]; ok {
+		_ = ro.Close()
+		delete(b.roDBs, ns)
+	}
+
+	if err := os.MkdirAll(b.path, 0o755); err != nil {
+		return nil, errors.Wrap(err, "create dir")
+	}
 
 	db, err := bbolt.Open(filepath.Join(b.path, ns), os.ModePerm, boltOptions)
 	if err != nil {
@@ -152,6 +197,7 @@ func (b *bolt) open(ns string) (*legacyKV, error) {
 		_, err := tx.CreateBucketIfNotExists([]byte(ns))
 		return err
 	}); err != nil {
+		_ = db.Close()
 		return nil, errors.Wrap(err, "create bucket")
 	}
 
@@ -165,9 +211,14 @@ func (b *bolt) Close() error {
 	defer b.mu.Unlock()
 
 	var err error
+	for _, db := range b.roDBs {
+		err = multierr.Append(err, db.Close())
+	}
+	clear(b.roDBs)
 	for _, db := range b.dbs {
 		err = multierr.Append(err, db.Close())
 	}
+	clear(b.dbs)
 
 	return err
 }

@@ -23,7 +23,6 @@ import (
 	"github.com/fatih/color"
 	"github.com/go-faster/errors"
 	"github.com/google/go-github/v62/github"
-	"github.com/spf13/viper"
 	"golang.org/x/net/proxy"
 
 	"github.com/iyear/tdl/core/util/netutil"
@@ -35,6 +34,7 @@ type Options struct {
 	DryRun bool   // report availability without downloading anything
 	Target string // install a specific release tag instead of the latest (e.g. v0.20.4)
 	Force  bool   // reinstall even when up to date; also allows downgrades
+	Proxy  string
 }
 
 // Run performs a self-update: checks the latest GitHub release, downloads the
@@ -59,7 +59,7 @@ func Run(ctx context.Context, opts Options) (rerr error) {
 		return nil
 	}
 
-	dialer, err := netutil.NewProxy(viper.GetString(consts.FlagProxy))
+	dialer, err := netutil.NewProxy(opts.Proxy)
 	if err != nil {
 		dialer = proxy.Direct
 	}

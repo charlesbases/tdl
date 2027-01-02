@@ -17,6 +17,8 @@ type Driver string
 
 const DriverTypeKey = "type"
 
+var ErrReadOnly = errors.New("storage opened in read-only mode")
+
 type Meta map[string]map[string][]byte // namespace, key, value
 
 type Storage interface {
@@ -26,6 +28,21 @@ type Storage interface {
 	Namespaces() ([]string, error)
 	Open(ns string) (storage.Storage, error)
 	io.Closer
+}
+
+// ReadOnlyOpener opens a namespace without acquiring an exclusive write lock
+// or creating missing database files on disk.
+type ReadOnlyOpener interface {
+	OpenReadOnly(ns string) (storage.Storage, error)
+}
+
+// OpenReadOnly opens ns in read-only mode when supported by the driver,
+// falling back to Open otherwise.
+func OpenReadOnly(s Storage, ns string) (storage.Storage, error) {
+	if ro, ok := s.(ReadOnlyOpener); ok {
+		return ro.OpenReadOnly(ns)
+	}
+	return s.Open(ns)
 }
 
 var drivers = map[Driver]func(map[string]any) (Storage, error){}
@@ -60,12 +77,8 @@ func NewWithMap(o map[string]string) (Storage, error) {
 	return New(driver, opts)
 }
 
-type ctxKey struct{}
+type emptyReadOnlyKV struct{}
 
-func With(ctx context.Context, kv Storage) context.Context {
-	return context.WithValue(ctx, ctxKey{}, kv)
-}
-
-func From(ctx context.Context) Storage {
-	return ctx.Value(ctxKey{}).(Storage)
-}
+func (emptyReadOnlyKV) Get(context.Context, string) ([]byte, error) { return nil, storage.ErrNotFound }
+func (emptyReadOnlyKV) Set(context.Context, string, []byte) error   { return ErrReadOnly }
+func (emptyReadOnlyKV) Delete(context.Context, string) error        { return ErrReadOnly }

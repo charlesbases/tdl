@@ -14,7 +14,7 @@ import (
 	"github.com/iyear/tdl/pkg/kv"
 )
 
-func Recover(ctx context.Context, file string) (rerr error) {
+func Recover(_ context.Context, stg kv.Storage, file string) (rerr error) {
 	f, err := os.Open(file)
 	if err != nil {
 		return errors.Wrap(err, "open file")
@@ -37,7 +37,7 @@ func Recover(ctx context.Context, file string) (rerr error) {
 		return errors.Wrap(err, "unmarshal metadata")
 	}
 
-	if err = kv.From(ctx).MigrateFrom(meta); err != nil {
+	if err = stg.MigrateFrom(meta); err != nil {
 		return errors.Wrap(err, "migrate from")
 	}
 

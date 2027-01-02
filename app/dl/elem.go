@@ -14,6 +14,7 @@ import (
 	"github.com/iyear/tdl/core/dcpool"
 	"github.com/iyear/tdl/core/downloader"
 	"github.com/iyear/tdl/core/tmedia"
+	"github.com/iyear/tdl/core/transport"
 	"github.com/iyear/tdl/core/util/tutil"
 )
 
@@ -81,14 +82,14 @@ func (i *iterElem) Open(partSize int) (downloader.Target, error) {
 		MessageID: int64(i.fromMsg.ID),
 		FileSize:  i.Size(),
 		PartSize:  partSize,
-	}, i.opts.Restart)
+	}, i.opts.Restart, i.opts.Preallocate)
 }
 
 // Refresh re-fetches the Telegram message to renew an expired FileReference during long retries.
 func (i *iterElem) Refresh(ctx context.Context) error {
 	msg, err := tutil.GetSingleMessage(ctx, i.pool.Default(ctx), i.from.InputPeer(), i.fromMsg.ID)
 	if err != nil {
-		if isTransientMetadataError(err) {
+		if transport.IsTransientMetadataError(err) {
 			i.pool.ResetDefault()
 		}
 		return err

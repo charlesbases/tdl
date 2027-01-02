@@ -69,6 +69,20 @@ func (h albumHistory) Invoke(_ context.Context, input bin.Encoder, output bin.De
 	switch req := input.(type) {
 	case *tg.MessagesGetChatsRequest:
 		result = &tg.MessagesChats{Chats: []tg.ChatClass{h.chat}}
+	case *tg.MessagesGetMessagesRequest:
+		res := &tg.MessagesMessages{Chats: []tg.ChatClass{h.chat}}
+		for _, idClass := range req.ID {
+			idObj, ok := idClass.(*tg.InputMessageID)
+			if !ok {
+				continue
+			}
+			for _, message := range h.messages {
+				if message.ID == idObj.ID {
+					res.Messages = append(res.Messages, message)
+				}
+			}
+		}
+		result = res
 	case *tg.MessagesGetHistoryRequest:
 		history := &tg.MessagesMessages{Chats: []tg.ChatClass{h.chat}}
 		for _, message := range h.messages {

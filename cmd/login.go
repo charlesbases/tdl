@@ -8,10 +8,9 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/iyear/tdl/app/login"
-	"github.com/iyear/tdl/core/logctx"
 )
 
-func NewLogin() *cobra.Command {
+func NewLogin(rt *Runtime) *cobra.Command {
 	var (
 		code bool
 		opts login.Options
@@ -22,14 +21,28 @@ func NewLogin() *cobra.Command {
 		Short:   "Login to Telegram",
 		GroupID: groupAccount.ID,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx, err := rt.WithLogger(cmd.Context(), "login")
+			if err != nil {
+				return err
+			}
+			stg, err := rt.OpenStorage(true)
+			if err != nil {
+				return err
+			}
+
+			opts.Namespace = rt.cfg.Namespace
+			opts.Proxy = rt.cfg.Proxy
+			opts.NTP = rt.cfg.NTP
+			opts.ReconnectTimeout = rt.cfg.ReconnectTimeout
+
 			color.Yellow("WARN: If data exists in the namespace, data will be overwritten")
 
 			// Legacy flag
 			if code {
-				return login.Code(logctx.Named(cmd.Context(), "login"))
+				return login.Code(ctx, stg, opts)
 			}
 
-			return login.Run(logctx.Named(cmd.Context(), "login"), opts)
+			return login.Run(ctx, stg, opts)
 		},
 	}
 

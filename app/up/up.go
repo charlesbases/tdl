@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"time"
 
 	"github.com/expr-lang/expr"
 	"github.com/expr-lang/expr/vm"
@@ -14,7 +15,6 @@ import (
 	"github.com/go-faster/errors"
 	"github.com/gotd/td/telegram"
 	"github.com/gotd/td/telegram/peers"
-	"github.com/spf13/viper"
 	"go.uber.org/multierr"
 
 	"github.com/iyear/tdl/core/dcpool"
@@ -22,7 +22,6 @@ import (
 	"github.com/iyear/tdl/core/tclient"
 	"github.com/iyear/tdl/core/uploader"
 	"github.com/iyear/tdl/core/util/tutil"
-	"github.com/iyear/tdl/pkg/consts"
 	"github.com/iyear/tdl/pkg/prog"
 	"github.com/iyear/tdl/pkg/texpr"
 	"github.com/iyear/tdl/pkg/utils"
@@ -39,6 +38,14 @@ type Options struct {
 	Photo    bool
 	Group    bool
 	Caption  string
+
+	// runtime transfer parameters injected by caller
+	PoolSize          int
+	Threads           int
+	Limit             int
+	Delay             time.Duration
+	ReconnectTimeout  time.Duration
+	DisableProgressPS bool
 }
 
 type Env struct {
@@ -70,8 +77,8 @@ func Run(ctx context.Context, c *telegram.Client, kvd storage.Storage, opts Opti
 	color.Blue("Files count: %d", len(files))
 
 	pool := dcpool.NewPool(c,
-		int64(viper.GetInt(consts.FlagPoolSize)),
-		tclient.NewDefaultMiddlewares(ctx, viper.GetDuration(consts.FlagReconnectTimeout))...)
+		int64(opts.PoolSize),
+		tclient.NewDefaultMiddlewares(ctx, opts.ReconnectTimeout)...)
 	defer multierr.AppendInvoke(&rerr, multierr.Close(pool))
 
 	manager := peers.Options{Storage: storage.NewPeers(kvd)}.Build(pool.Default(ctx))
@@ -88,14 +95,23 @@ func Run(ctx context.Context, c *telegram.Client, kvd storage.Storage, opts Opti
 
 	upProgress := prog.New(utils.Byte.FormatBinaryBytes)
 	upProgress.SetNumTrackersExpected(len(files))
-	if !viper.GetBool(consts.FlagDisableProgressPS) {
+	if !opts.DisableProgressPS {
 		prog.EnablePS(ctx, upProgress)
+	}
+
+	threads := opts.Threads
+	if threads <= 0 {
+		threads = 4
+	}
+	limit := opts.Limit
+	if limit <= 0 {
+		limit = 2
 	}
 
 	options := uploader.Options{
 		Client:   pool.Default(ctx),
-		Threads:  viper.GetInt(consts.FlagThreads),
-		Iter:     newIter(files, to, caption, opts.Chat, opts.Thread, opts.Photo, opts.Remove, opts.Group, viper.GetDuration(consts.FlagDelay), manager),
+		Threads:  threads,
+		Iter:     newIter(files, to, caption, opts.Chat, opts.Thread, opts.Photo, opts.Remove, opts.Group, opts.Delay, manager),
 		Progress: newProgress(upProgress),
 	}
 
@@ -104,7 +120,7 @@ func Run(ctx context.Context, c *telegram.Client, kvd storage.Storage, opts Opti
 	go upProgress.Render()
 	defer prog.Wait(ctx, upProgress)
 
-	return up.Upload(ctx, viper.GetInt(consts.FlagLimit))
+	return up.Upload(ctx, limit)
 }
 
 func resolveDest(ctx context.Context, manager *peers.Manager, input string) (*vm.Program, error) {

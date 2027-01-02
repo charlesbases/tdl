@@ -16,6 +16,7 @@ type RetryObserver interface {
 type ProgressState struct {
 	Downloaded int64
 	Total      int64
+	Resumed    bool
 }
 
 type RetryState struct {

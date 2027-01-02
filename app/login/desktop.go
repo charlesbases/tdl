@@ -12,11 +12,9 @@ import (
 	"github.com/go-faster/errors"
 	"github.com/gotd/td/session"
 	tdtdesktop "github.com/gotd/td/session/tdesktop"
-	"github.com/spf13/viper"
 
 	"github.com/iyear/tdl/core/storage"
 	"github.com/iyear/tdl/core/util/fsutil"
-	"github.com/iyear/tdl/pkg/consts"
 	"github.com/iyear/tdl/pkg/key"
 	"github.com/iyear/tdl/pkg/kv"
 	"github.com/iyear/tdl/pkg/tclient"
@@ -26,15 +24,13 @@ import (
 
 const tdata = "tdata"
 
-func Desktop(ctx context.Context, opts Options) error {
-	ns := viper.GetString(consts.FlagNamespace)
-
-	kvd, err := kv.From(ctx).Open(ns)
+func Desktop(ctx context.Context, stg kv.Storage, opts Options) error {
+	kvd, err := stg.Open(opts.Namespace)
 	if err != nil {
 		return errors.Wrap(err, "open kv")
 	}
 
-	desktop, err := findDesktop(opts.Desktop)
+	desktop, err := findDesktop(opts.Desktop, opts.HomeDir)
 	if err != nil {
 		return err
 	}
@@ -83,7 +79,7 @@ func Desktop(ctx context.Context, opts Options) error {
 		LoginType: TypeDesktop.String(),
 	})
 
-	color.Green("Import %s successfully to '%s' namespace!", acc, ns)
+	color.Green("Import %s successfully to '%s' namespace!", acc, opts.Namespace)
 
 	// logout
 	confirm, logout := &survey.Confirm{
@@ -107,9 +103,12 @@ func Desktop(ctx context.Context, opts Options) error {
 	return nil
 }
 
-func findDesktop(desktop string) (string, error) {
+func findDesktop(desktop, homeDir string) (string, error) {
 	if desktop == "" { // auto detect
-		if desktop = detectAppData(); desktop == "" {
+		if homeDir == "" {
+			homeDir, _ = os.UserHomeDir()
+		}
+		if desktop = detectAppData(homeDir); desktop == "" {
 			return "", fmt.Errorf("no data found in possible paths, please specify path to Telegram Desktop directory with `-d` flag")
 		}
 		return desktop, nil
@@ -127,8 +126,8 @@ func findDesktop(desktop string) (string, error) {
 	return desktop, nil
 }
 
-func detectAppData() string {
-	for _, p := range tpath.Desktop.AppData(consts.HomeDir) {
+func detectAppData(homeDir string) string {
+	for _, p := range tpath.Desktop.AppData(homeDir) {
 		if path := appendTData(p); fsutil.PathExists(path) {
 			return path
 		}

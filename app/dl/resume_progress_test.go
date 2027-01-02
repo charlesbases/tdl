@@ -3,13 +3,16 @@ package dl
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -36,7 +39,7 @@ func TestPartTargetResumeCorruptAndRestart(t *testing.T) {
 	chunk0 := bytes.Repeat([]byte{'A'}, partSize)
 	chunk2 := bytes.Repeat([]byte{'C'}, partSize)
 
-	target, err := openPartTarget(tmpPath, meta, false)
+	target, err := openPartTarget(tmpPath, meta, false, false)
 	require.NoError(t, err)
 	_, err = target.WriteAt(chunk0, 0)
 	require.NoError(t, err)
@@ -47,7 +50,7 @@ func TestPartTargetResumeCorruptAndRestart(t *testing.T) {
 	require.NoError(t, target.Close())
 
 	// 正常续传：恢复分片 0 与 2，不重复下载。
-	resumed, err := openPartTarget(tmpPath, meta, false)
+	resumed, err := openPartTarget(tmpPath, meta, false, false)
 	require.NoError(t, err)
 	require.True(t, resumed.ChunkState().Has(0))
 	require.False(t, resumed.ChunkState().Has(1))
@@ -61,21 +64,21 @@ func TestPartTargetResumeCorruptAndRestart(t *testing.T) {
 	raw[len(raw)-1] ^= 0xff
 	require.NoError(t, os.WriteFile(partMetaPath(tmpPath), raw, 0o644))
 
-	recovered, err := openPartTarget(tmpPath, meta, false)
+	recovered, err := openPartTarget(tmpPath, meta, false, false)
 	require.NoError(t, err)
 	require.Equal(t, int64(0), recovered.ChunkState().Downloaded())
 	require.False(t, recovered.ChunkState().Has(0))
 	require.NoError(t, recovered.Close())
 
 	// --restart 强制从 0 重下。
-	t2, err := openPartTarget(tmpPath, meta, false)
+	t2, err := openPartTarget(tmpPath, meta, false, false)
 	require.NoError(t, err)
 	_, err = t2.WriteAt(chunk0, 0)
 	require.NoError(t, err)
 	require.NoError(t, t2.ChunkState().MarkDone(0, int64(len(chunk0))))
 	require.NoError(t, t2.Close())
 
-	restarted, err := openPartTarget(tmpPath, meta, true)
+	restarted, err := openPartTarget(tmpPath, meta, true, false)
 	require.NoError(t, err)
 	require.Equal(t, int64(0), restarted.ChunkState().Downloaded())
 	require.False(t, restarted.ChunkState().Has(0))
@@ -92,6 +95,8 @@ func (p dlTestPool) FileClient(context.Context, int) *tg.Client  { return p.clie
 func (p dlTestPool) FileTakeout(context.Context, int) *tg.Client { return p.client }
 func (p dlTestPool) Default(context.Context) *tg.Client          { return p.client }
 func (p dlTestPool) ResetDC(int) bool                            { return false }
+func (p dlTestPool) ResetFileDC(int) bool                        { return false }
+func (p dlTestPool) ResetMetadataDC(int) bool                    { return false }
 func (p dlTestPool) ResetDefault() bool {
 	if p.onResetDefault != nil {
 		return p.onResetDefault()
@@ -497,4 +502,188 @@ func TestDonePostKeepsPartOnFailureAndTruncatesTail(t *testing.T) {
 	require.True(t, bytes.Equal(payload, got))
 	_, finished := it3.Finished()[elem3.logicalPos]
 	require.True(t, finished)
+}
+
+func TestPartTargetPreallocateSetsFullSizeOnCreate(t *testing.T) {
+	const fileSize = int64(4096*3 + 512)
+	dir := t.TempDir()
+
+	// 默认不预分配：新建 .tmp 大小为 0。
+	noPrePath := filepath.Join(dir, "nopre.mp4.tmp")
+	t1, err := openPartTarget(noPrePath, partMeta{DialogID: 1, MessageID: 1, FileSize: fileSize, PartSize: 4096}, false, false)
+	require.NoError(t, err)
+	stat1, err := os.Stat(noPrePath)
+	require.NoError(t, err)
+	require.Equal(t, int64(0), stat1.Size())
+	require.NoError(t, t1.Close())
+
+	// 显式开启预分配：新建 .tmp 立即分配为完整目标长度。
+	prePath := filepath.Join(dir, "pre.mp4.tmp")
+	t2, err := openPartTarget(prePath, partMeta{DialogID: 1, MessageID: 2, FileSize: fileSize, PartSize: 4096}, false, true)
+	require.NoError(t, err)
+	stat2, err := os.Stat(prePath)
+	require.NoError(t, err)
+	require.Equal(t, fileSize, stat2.Size())
+	require.NoError(t, t2.Close())
+}
+
+type batchCountingInvoker struct {
+	chat       *tg.Chat
+	messages   map[int]*tg.Message
+	chatCalls  atomic.Int32
+	batchCalls atomic.Int32
+}
+
+func (b *batchCountingInvoker) Invoke(_ context.Context, input bin.Encoder, output bin.Decoder) error {
+	var result bin.Encoder
+	switch req := input.(type) {
+	case *tg.MessagesGetChatsRequest:
+		b.chatCalls.Add(1)
+		result = &tg.MessagesChats{Chats: []tg.ChatClass{b.chat}}
+	case *tg.MessagesGetMessagesRequest:
+		b.batchCalls.Add(1)
+		res := &tg.MessagesMessages{Chats: []tg.ChatClass{b.chat}}
+		for _, idClass := range req.ID {
+			if idObj, ok := idClass.(*tg.InputMessageID); ok {
+				if m, exists := b.messages[idObj.ID]; exists {
+					res.Messages = append(res.Messages, m)
+				} else {
+					res.Messages = append(res.Messages, &tg.MessageEmpty{ID: idObj.ID})
+				}
+			}
+		}
+		result = res
+	default:
+		return fmt.Errorf("unexpected RPC %T", input)
+	}
+	var buf bin.Buffer
+	if err := result.Encode(&buf); err != nil {
+		return err
+	}
+	return output.Decode(&buf)
+}
+
+func TestIterBatchPrefetchAndPeerReuse(t *testing.T) {
+	chat := &tg.Chat{ID: 77, Title: "BatchChat", Photo: &tg.ChatPhotoEmpty{}}
+	peer := &tg.InputPeerChat{ChatID: chat.ID}
+
+	msgs := make(map[int]*tg.Message)
+	for _, id := range []int{10, 11, 13, 14} { // 12 缺失（模拟已删除）
+		msgs[id] = &tg.Message{
+			ID:     id,
+			PeerID: &tg.PeerChat{ChatID: chat.ID},
+			Media: &tg.MessageMediaDocument{Document: &tg.Document{
+				ID: int64(id), MimeType: "video/mp4", Size: 100,
+				Attributes: []tg.DocumentAttributeClass{&tg.DocumentAttributeFilename{FileName: fmt.Sprintf("%d.mp4", id)}},
+			}},
+		}
+	}
+
+	inv := &batchCountingInvoker{chat: chat, messages: msgs}
+	api := tg.NewClient(inv)
+	it, err := newIter(dlTestPool{client: api}, peers.Options{}.Build(api),
+		[][]*tmessage.Dialog{{{Peer: peer, Messages: []int{10, 11, 12, 13, 14}}}},
+		Options{Dir: t.TempDir(), Template: "{{ .FileName }}"}, 0)
+	require.NoError(t, err)
+
+	var gotIDs []int
+	for it.Next(context.Background()) {
+		elem := it.Value().(*iterElem)
+		gotIDs = append(gotIDs, elem.fromMsg.ID)
+	}
+	require.NoError(t, it.Err())
+	require.Equal(t, []int{10, 11, 13, 14}, gotIDs)
+	require.Equal(t, int64(1), it.SkippedDeleted())
+	require.Equal(t, int32(1), inv.chatCalls.Load(), "same dialog must resolve peer only once")
+	require.Equal(t, int32(1), inv.batchCalls.Load(), "5 messages in one dialog must be prefetched in 1 batch RPC")
+}
+
+func TestJSONProgressEndToEndNDJSON(t *testing.T) {
+	const partSize = 4096
+	payload := bytes.Repeat([]byte("abcd"), partSize/2) // 8192 bytes = 2 chunks
+	dir := t.TempDir()
+
+	var attempts atomic.Int32
+	inv := dlTestInvoker(func(ctx context.Context, req *tg.UploadGetFileRequest) (tg.UploadFileClass, error) {
+		if req.Offset == partSize && attempts.Add(1) == 1 {
+			return nil, io.EOF
+		}
+		end := min(int(req.Offset)+req.Limit, len(payload))
+		return &tg.UploadFile{Bytes: append([]byte(nil), payload[req.Offset:end]...)}, nil
+	})
+
+	it, elem := newTestIterAndElem(t, dir, "stream.mp4", int64(len(payload)), Options{Format: FormatJSON})
+	var buf bytes.Buffer
+	jp := newJSONProgress(&buf, it, Options{Dir: dir, Format: FormatJSON})
+
+	jp.EmitStart(1, 0)
+	err := downloader.New(downloader.Options{
+		Pool:       dlTestPool{client: tg.NewClient(inv)},
+		Threads:    1,
+		Iter:       &singleElemIter{elem: elem},
+		Progress:   jp,
+		PartSize:   partSize,
+		MinBackoff: 5 * time.Millisecond,
+		MaxBackoff: 15 * time.Millisecond,
+	}).Download(context.Background(), 1)
+	require.NoError(t, err)
+	jp.EmitSummary(1, len(it.Finished()), jp.Failed(), it.SkippedDeleted())
+
+	lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
+	require.GreaterOrEqual(t, len(lines), 5)
+
+	seenEvents := make(map[string]int)
+	for _, line := range lines {
+		var ev jsonEvent
+		require.NoError(t, json.Unmarshal([]byte(line), &ev))
+		seenEvents[ev.Event]++
+	}
+	require.Equal(t, 1, seenEvents["start"])
+	require.Equal(t, 1, seenEvents["add"])
+	require.GreaterOrEqual(t, seenEvents["progress"], 2)
+	require.Equal(t, 1, seenEvents["retry"])
+	require.Equal(t, 1, seenEvents["done"])
+	require.Equal(t, 1, seenEvents["summary"])
+
+	finalData, err := os.ReadFile(filepath.Join(dir, "stream.mp4"))
+	require.NoError(t, err)
+	require.Equal(t, payload, finalData)
+
+	// 验证单文件断点续传的初始进度事件带 resume=true，后续新分片带 resume=false。
+	resumeDir := t.TempDir()
+	itR, elemR := newTestIterAndElem(t, resumeDir, "partial.mp4", int64(len(payload)), Options{Format: FormatJSON})
+	pt, err := openPartTarget(elemR.tmpPath, partMeta{DialogID: elemR.from.ID(), MessageID: int64(elemR.fromMsg.ID), FileSize: int64(len(payload)), PartSize: partSize}, false, false)
+	require.NoError(t, err)
+	_, err = pt.WriteAt(payload[:partSize], 0)
+	require.NoError(t, err)
+	require.NoError(t, pt.ChunkState().MarkDone(0, partSize))
+	require.NoError(t, pt.Close())
+
+	var rbuf bytes.Buffer
+	jpR := newJSONProgress(&rbuf, itR, Options{Dir: resumeDir, Format: FormatJSON})
+	err = downloader.New(downloader.Options{
+		Pool: dlTestPool{client: tg.NewClient(dlTestInvoker(func(ctx context.Context, req *tg.UploadGetFileRequest) (tg.UploadFileClass, error) {
+			end := min(int(req.Offset)+req.Limit, len(payload))
+			return &tg.UploadFile{Bytes: append([]byte(nil), payload[req.Offset:end]...)}, nil
+		}))},
+		Threads:  1,
+		Iter:     &singleElemIter{elem: elemR},
+		Progress: jpR,
+		PartSize: partSize,
+	}).Download(context.Background(), 1)
+	require.NoError(t, err)
+
+	var progEvents []jsonEvent
+	for _, line := range strings.Split(strings.TrimSpace(rbuf.String()), "\n") {
+		var ev jsonEvent
+		require.NoError(t, json.Unmarshal([]byte(line), &ev))
+		if ev.Event == "progress" {
+			progEvents = append(progEvents, ev)
+		}
+	}
+	require.Len(t, progEvents, 2)
+	require.True(t, progEvents[0].Resume, "initial resumed baseline must carry resume=true")
+	require.Equal(t, int64(partSize), progEvents[0].Downloaded)
+	require.False(t, progEvents[1].Resume, "newly downloaded chunk must carry resume=false")
+	require.Equal(t, int64(len(payload)), progEvents[1].Downloaded)
 }

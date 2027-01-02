@@ -1,8 +1,10 @@
 package kv
 
 import (
+	"bytes"
 	"context"
 	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/go-faster/errors"
@@ -39,6 +41,10 @@ func newLegacy(opts map[string]any) (*legacy, error) {
 		return nil, errors.Wrap(err, "validate options")
 	}
 
+	if err := os.MkdirAll(filepath.Dir(o.Path), 0o755); err != nil {
+		return nil, errors.Wrap(err, "create dir")
+	}
+
 	db, err := bbolt.Open(o.Path, os.ModePerm, boltOptions)
 	if err != nil {
 		return nil, errors.Wrap(err, "open db")
@@ -63,7 +69,7 @@ func (l *legacy) MigrateTo() (Meta, error) {
 			ns := string(name)
 			meta[ns] = make(map[string][]byte)
 			return b.ForEach(func(k, v []byte) error {
-				meta[ns][string(k)] = v
+				meta[ns][string(k)] = bytes.Clone(v)
 				return nil
 			})
 		})
@@ -108,6 +114,13 @@ func (l *legacy) Open(ns string) (storage.Storage, error) {
 	return l.open(ns)
 }
 
+func (l *legacy) OpenReadOnly(ns string) (storage.Storage, error) {
+	if ns == "" {
+		return nil, errors.New("namespace is required")
+	}
+	return &readOnlyBoltKV{db: l.bolt, ns: []byte(ns)}, nil
+}
+
 func (l *legacy) open(ns string) (*legacyKV, error) {
 	if ns == "" {
 		return nil, errors.New("namespace is required")
@@ -131,11 +144,18 @@ type legacyKV struct {
 	ns []byte
 }
 
-func (l *legacyKV) Get(_ context.Context, key string) ([]byte, error) {
+func boltGet(db *bbolt.DB, ns []byte, key string) ([]byte, error) {
 	var val []byte
 
-	if err := l.db.View(func(tx *bbolt.Tx) error {
-		val = tx.Bucket(l.ns).Get([]byte(key))
+	if err := db.View(func(tx *bbolt.Tx) error {
+		bk := tx.Bucket(ns)
+		if bk == nil {
+			return nil
+		}
+		if raw := bk.Get([]byte(key)); raw != nil {
+			// bbolt 切片仅在只读事务期内有效，返回前必须深拷贝。
+			val = bytes.Clone(raw)
+		}
 		return nil
 	}); err != nil {
 		return nil, err
@@ -145,6 +165,10 @@ func (l *legacyKV) Get(_ context.Context, key string) ([]byte, error) {
 		return nil, storage.ErrNotFound
 	}
 	return val, nil
+}
+
+func (l *legacyKV) Get(_ context.Context, key string) ([]byte, error) {
+	return boltGet(l.db, l.ns, key)
 }
 
 func (l *legacyKV) Set(_ context.Context, key string, value []byte) error {
@@ -158,3 +182,15 @@ func (l *legacyKV) Delete(_ context.Context, key string) error {
 		return tx.Bucket(l.ns).Delete([]byte(key))
 	})
 }
+
+type readOnlyBoltKV struct {
+	db *bbolt.DB
+	ns []byte
+}
+
+func (l *readOnlyBoltKV) Get(_ context.Context, key string) ([]byte, error) {
+	return boltGet(l.db, l.ns, key)
+}
+
+func (l *readOnlyBoltKV) Set(context.Context, string, []byte) error { return ErrReadOnly }
+func (l *readOnlyBoltKV) Delete(context.Context, string) error      { return ErrReadOnly }

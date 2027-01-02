@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -13,13 +12,11 @@ import (
 	"time"
 
 	"github.com/fatih/color"
-	"github.com/gabriel-vasile/mimetype"
 	"github.com/go-faster/errors"
 	"github.com/gotd/td/tgerr"
 	pw "github.com/jedib0t/go-pretty/v6/progress"
 
 	"github.com/iyear/tdl/core/downloader"
-	"github.com/iyear/tdl/core/util/fsutil"
 	"github.com/iyear/tdl/pkg/prog"
 	"github.com/iyear/tdl/pkg/utils"
 )
@@ -203,12 +200,11 @@ func (p *progress) OnDone(elem downloader.Elem, err error) {
 	}
 
 	// 先校验大小并完成重命名，确认落盘成功后再删 .tmp.part，避免目标被占用导致丢失全部续传进度。
-	if err := p.donePost(e); err != nil {
+	if _, err := finalizeTempFile(e, p.opts.RewriteExt); err != nil {
 		p.failed.Add(1)
 		p.fail(t, elem, errors.Wrap(err, "post file"))
 		return
 	}
-	_ = os.Remove(partMetaPath(e.tmpPath))
 
 	p.it.Finish(e.logicalPos)
 
@@ -334,51 +330,6 @@ func shortErrorLabel(err error) string {
 		return msg[:45] + "..."
 	}
 	return msg
-}
-
-func (p *progress) donePost(elem *iterElem) error {
-	if expected := elem.Size(); expected > 0 {
-		stat, err := os.Stat(elem.tmpPath)
-		if err != nil {
-			return errors.Wrap(err, "stat temp file")
-		}
-		if stat.Size() < expected {
-			return errors.Errorf("incomplete temp file: got %d bytes, want %d", stat.Size(), expected)
-		}
-		if stat.Size() > expected {
-			if err := os.Truncate(elem.tmpPath, expected); err != nil {
-				return errors.Wrap(err, "truncate temp file")
-			}
-		}
-	}
-
-	newfile := strings.TrimSuffix(filepath.Base(elem.tmpPath), tempExt)
-
-	if p.opts.RewriteExt {
-		mime, err := mimetype.DetectFile(elem.tmpPath)
-		if err != nil {
-			return errors.Wrap(err, "detect mime")
-		}
-		ext := mime.Extension()
-		if ext != "" && (filepath.Ext(newfile) != ext) {
-			newfile = fsutil.GetNameWithoutExt(newfile) + ext
-		}
-	}
-
-	newpath := filepath.Join(filepath.Dir(elem.tmpPath), newfile)
-	if err := os.Rename(elem.tmpPath, newpath); err != nil {
-		return errors.Wrap(err, "rename file")
-	}
-
-	// Set file modification time to message date if available
-	if date := elem.Date(); date > 0 {
-		fileTime := time.Unix(date, 0)
-		if err := os.Chtimes(newpath, fileTime, fileTime); err != nil {
-			return errors.Wrap(err, "set file time")
-		}
-	}
-
-	return nil
 }
 
 func (p *progress) fail(t *pw.Tracker, elem downloader.Elem, err error) {

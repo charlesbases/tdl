@@ -57,8 +57,6 @@ type ListOptions struct {
 }
 
 func List(ctx context.Context, c *telegram.Client, kvd storage.Storage, opts ListOptions) error {
-	log := logctx.From(ctx)
-
 	// align output
 	runewidth.EastAsianWidth = false
 	runewidth.DefaultCondition.EastAsianWidth = false
@@ -80,61 +78,18 @@ func List(ctx context.Context, c *telegram.Client, kvd storage.Storage, opts Lis
 		return fmt.Errorf("failed to compile filter: %w", err)
 	}
 
-	// Manually iterate through dialogs to handle errors gracefully
-	// This allows us to skip problematic dialogs (deleted/inaccessible channels)
-	// rather than failing completely when ExtractPeer fails
-	dialogs, skipped := fetchDialogsWithErrorHandling(ctx, c.API())
-	if skipped > 0 {
-		log.Warn("skipped problematic dialogs during iteration",
-			zap.Int("skipped", skipped),
-			zap.Int("fetched", len(dialogs)))
-	}
-
-	blocked, err := tutil.GetBlockedDialogs(ctx, c.API())
-	if err != nil {
-		return err
-	}
-
-	manager := peers.Options{Storage: storage.NewPeers(kvd)}.Build(c.API())
-	result := make([]*Dialog, 0, len(dialogs))
-	for _, d := range dialogs {
-		id := tutil.GetInputPeerID(d.Peer)
-
-		// we can update our access hash state if there is any new peer.
-		if err = applyPeers(ctx, manager, d.Entities, id); err != nil {
-			log.Warn("failed to apply peer updates", zap.Int64("id", id), zap.Error(err))
-		}
-
-		// filter blocked peers
-		if _, ok := blocked[id]; ok {
-			continue
-		}
-
-		var r *Dialog
-		switch t := d.Peer.(type) {
-		case *tg.InputPeerUser:
-			r = processUser(t.UserID, d.Entities)
-		case *tg.InputPeerChannel:
-			r = processChannel(ctx, c.API(), t.ChannelID, d.Entities)
-		case *tg.InputPeerChat:
-			r = processChat(t.ChatID, d.Entities)
-		}
-
-		// skip unsupported types
-		if r == nil {
-			continue
-		}
-
-		// filter
+	result := make([]*Dialog, 0)
+	if err = StreamDialogs(ctx, c.API(), kvd, func(r *Dialog) error {
 		b, err := texpr.Run(filter, r)
 		if err != nil {
 			return fmt.Errorf("failed to run filter: %w", err)
 		}
-		if !b.(bool) {
-			continue
+		if b.(bool) {
+			result = append(result, r)
 		}
-
-		result = append(result, r)
+		return nil
+	}); err != nil {
+		return err
 	}
 
 	switch opts.Output {
@@ -152,6 +107,60 @@ func List(ctx context.Context, c *telegram.Client, kvd storage.Storage, opts Lis
 	}
 
 	return nil
+}
+
+// StreamDialogs iterates non-blocked dialogs page by page and calls yield for each resolved Dialog.
+func StreamDialogs(ctx context.Context, api *tg.Client, kvd storage.Storage, yield func(*Dialog) error) error {
+	log := logctx.From(ctx)
+
+	blocked, err := tutil.GetBlockedDialogs(ctx, api)
+	if err != nil {
+		return err
+	}
+
+	manager := peers.Options{Storage: storage.NewPeers(kvd)}.Build(api)
+
+	var (
+		yieldErr error
+		fetched  int
+	)
+	skipped := streamDialogElems(ctx, api, func(d dialogs.Elem) bool {
+		fetched++
+		id := tutil.GetInputPeerID(d.Peer)
+
+		if err := applyPeers(ctx, manager, d.Entities, id); err != nil {
+			log.Warn("failed to apply peer updates", zap.Int64("id", id), zap.Error(err))
+		}
+
+		if _, ok := blocked[id]; ok {
+			return true
+		}
+
+		var r *Dialog
+		switch t := d.Peer.(type) {
+		case *tg.InputPeerUser:
+			r = processUser(t.UserID, d.Entities)
+		case *tg.InputPeerChannel:
+			r = processChannel(ctx, api, t.ChannelID, d.Entities)
+		case *tg.InputPeerChat:
+			r = processChat(t.ChatID, d.Entities)
+		}
+		if r == nil {
+			return true
+		}
+
+		if err := yield(r); err != nil {
+			yieldErr = err
+			return false
+		}
+		return true
+	})
+	if skipped > 0 {
+		log.Warn("skipped problematic dialogs during iteration",
+			zap.Int("skipped", skipped),
+			zap.Int("fetched", fetched))
+	}
+	return yieldErr
 }
 
 func printTable(result []*Dialog) {
@@ -382,13 +391,19 @@ func applyPeers(ctx context.Context, manager *peers.Manager, entities peer.Entit
 
 // fetchDialogsWithErrorHandling manually iterates through dialogs using the raw Telegram API
 // to gracefully handle errors from problematic dialogs (deleted/inaccessible channels).
-// Instead of failing completely when ExtractPeer fails in gotd's iterator, it logs errors
-// and continues, skipping bad dialogs.
 func fetchDialogsWithErrorHandling(ctx context.Context, api *tg.Client) ([]dialogs.Elem, int) {
+	var allElems []dialogs.Elem
+	skipped := streamDialogElems(ctx, api, func(el dialogs.Elem) bool {
+		allElems = append(allElems, el)
+		return true
+	})
+	return allElems, skipped
+}
+
+func streamDialogElems(ctx context.Context, api *tg.Client, yield func(dialogs.Elem) bool) int {
 	log := logctx.From(ctx)
 	const batchSize = 100
 	var (
-		allElems   []dialogs.Elem
 		skipped    int
 		offsetID   int
 		offsetDate int
@@ -429,19 +444,16 @@ func fetchDialogsWithErrorHandling(ctx context.Context, api *tg.Client) ([]dialo
 			users = d.Users
 			chats = d.Chats
 		case *tg.MessagesDialogsNotModified:
-			// No more dialogs
-			return allElems, skipped
+			return skipped
 		default:
 			log.Error("unexpected dialog type", zap.String("type", fmt.Sprintf("%T", result)))
-			return allElems, skipped
+			return skipped
 		}
 
 		if len(dialogsSlice) == 0 {
 			break
 		}
 
-		// Build entities map for this batch
-		// Convert slices to maps as required by peer.NewEntities
 		userMap := make(map[int64]*tg.User)
 		for _, u := range users {
 			if user, ok := u.(*tg.User); ok {
@@ -451,8 +463,6 @@ func fetchDialogsWithErrorHandling(ctx context.Context, api *tg.Client) ([]dialo
 
 		chatMap := make(map[int64]*tg.Chat)
 		channelMap := make(map[int64]*tg.Channel)
-		// channels the account can no longer access still carry an access hash,
-		// which is enough to build the offset peer for the next batch
 		forbiddenMap := make(map[int64]*tg.ChannelForbidden)
 		for _, c := range chats {
 			switch chat := c.(type) {
@@ -467,8 +477,6 @@ func fetchDialogsWithErrorHandling(ctx context.Context, api *tg.Client) ([]dialo
 
 		entities := peer.NewEntities(userMap, chatMap, channelMap)
 
-		// Build message map for quick lookup. Channel message IDs are only
-		// unique inside their channel, so the key includes the channel ID.
 		messageMap := make(map[messageKey]tg.NotEmptyMessage)
 		for _, msg := range messages {
 			switch m := msg.(type) {
@@ -479,7 +487,6 @@ func fetchDialogsWithErrorHandling(ctx context.Context, api *tg.Client) ([]dialo
 			}
 		}
 
-		// Process each dialog in this batch
 		batchNew := 0
 		for _, d := range dialogsSlice {
 			dialog, ok := d.(*tg.Dialog)
@@ -487,7 +494,6 @@ func fetchDialogsWithErrorHandling(ctx context.Context, api *tg.Client) ([]dialo
 				continue
 			}
 
-			// Find the peer ID for logging purposes
 			var peerID int64
 			switch p := dialog.Peer.(type) {
 			case *tg.PeerUser:
@@ -502,23 +508,14 @@ func fetchDialogsWithErrorHandling(ctx context.Context, api *tg.Client) ([]dialo
 				continue
 			}
 
-			// Skip if we've already seen this dialog (deduplication)
 			if seen[peerID] {
 				continue
 			}
 			seen[peerID] = true
 			batchNew++
 
-			// Try to extract the peer - THIS IS WHERE THE ORIGINAL ERROR OCCURS
-			// In gotd's query/dialogs iterator, it calls ExtractPeer without error handling,
-			// causing a panic when a channel doesn't exist in entities.
-			// We catch it here and skip the problematic dialog instead.
-			// See: https://github.com/iyear/tdl/issues/713
 			inputPeer, err := entities.ExtractPeer(dialog.Peer)
 			if err != nil {
-				// This dialog references a channel/chat that doesn't exist in entities
-				// (likely deleted, user was banned, or channel is inaccessible).
-				// Log and skip it instead of failing.
 				log.Warn("skipping dialog with missing peer",
 					zap.Int64("peer_id", peerID),
 					zap.String("peer_type", fmt.Sprintf("%T", dialog.Peer)),
@@ -527,27 +524,22 @@ func fetchDialogsWithErrorHandling(ctx context.Context, api *tg.Client) ([]dialo
 				continue
 			}
 
-			// Get the last message for this dialog from message map
 			lastMsg := messageMap[newMessageKey(dialog.Peer, dialog.TopMessage)]
 
-			// Successfully processed this dialog
-			allElems = append(allElems, dialogs.Elem{
+			if !yield(dialogs.Elem{
 				Peer:     inputPeer,
 				Entities: entities,
 				Dialog:   dialog,
 				Last:     lastMsg,
-			})
+			}) {
+				return skipped
+			}
 		}
 
-		// Check if we've fetched all dialogs. A short page means the end, even
-		// when every dialog on it was skipped (e.g. forbidden channels): the
-		// list is complete, so this must not warn about incompleteness.
 		if len(dialogsSlice) < batchSize {
 			break
 		}
 
-		// Stop if this full batch added no new dialog (e.g. the server returned
-		// a page we have already seen), otherwise the loop never ends.
 		if batchNew == 0 {
 			log.Warn("dialog batch added no new dialogs, stopping pagination",
 				zap.Int("batch", len(dialogsSlice)))
@@ -555,11 +547,6 @@ func fetchDialogsWithErrorHandling(ctx context.Context, api *tg.Client) ([]dialo
 			break
 		}
 
-		// Update the offset for the next batch from the last dialog that has
-		// its top message, like Telethon does. A dialog whose top message is
-		// missing from the batch (e.g. a forbidden channel we can no longer
-		// read) must not reset the offset to zero, or the next request
-		// returns the first page again and the loop never ends.
 		for i := len(dialogsSlice) - 1; i >= 0; i-- {
 			dlg, ok := dialogsSlice[i].(*tg.Dialog)
 			if !ok {
@@ -583,10 +570,9 @@ func fetchDialogsWithErrorHandling(ctx context.Context, api *tg.Client) ([]dialo
 			offsetPeer = peer
 			break
 		}
-
 	}
 
-	return allElems, skipped
+	return skipped
 }
 
 // offsetPeerFor builds the pagination offset peer for a dialog peer. Channels

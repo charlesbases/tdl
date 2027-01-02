@@ -6,15 +6,13 @@ import (
 
 	"github.com/gotd/td/telegram"
 	"github.com/spf13/cobra"
-	"github.com/spf13/viper"
 
 	"github.com/iyear/tdl/app/dl"
-	"github.com/iyear/tdl/core/logctx"
 	"github.com/iyear/tdl/core/storage"
 	"github.com/iyear/tdl/pkg/consts"
 )
 
-func NewDownload() *cobra.Command {
+func NewDownload(rt *Runtime) *cobra.Command {
 	var opts dl.Options
 
 	cmd := &cobra.Command{
@@ -27,10 +25,16 @@ func NewDownload() *cobra.Command {
 				return fmt.Errorf("no urls or files provided")
 			}
 
-			opts.Template = viper.GetString(consts.FlagDlTemplate)
+			opts.PoolSize = rt.cfg.PoolSize
+			opts.FilePoolSize = rt.cfg.FilePoolSize
+			opts.Threads = rt.cfg.Threads
+			opts.Limit = rt.cfg.Limit
+			opts.Delay = rt.cfg.Delay
+			opts.ReconnectTimeout = rt.cfg.ReconnectTimeout
+			opts.DisableProgressPS = rt.cfg.DisableProgressPS
 
-			return tRun(cmd.Context(), func(ctx context.Context, c *telegram.Client, kvd storage.Storage) error {
-				return dl.Run(logctx.Named(ctx, "dl"), c, kvd, opts)
+			return rt.RunClient(cmd.Context(), "dl", func(ctx context.Context, c *telegram.Client, kvd storage.Storage) error {
+				return dl.Run(ctx, c, kvd, opts)
 			})
 		},
 	}
@@ -47,14 +51,13 @@ func NewDownload() *cobra.Command {
 	cmd.Flags().StringSliceVarP(&opts.URLs, "url", "u", []string{}, "telegram message links")
 	cmd.Flags().StringSliceVarP(&opts.Files, file, "f", []string{}, "official client exported files")
 
-	cmd.Flags().String(consts.FlagDlTemplate, `{{ .DialogID }}_{{ .MessageID }}_{{ filenamify .FileName }}`, "download file name template")
+	cmd.Flags().StringVar(&opts.Template, consts.FlagDlTemplate, `{{ .DialogID }}_{{ .MessageID }}_{{ filenamify .FileName }}`, "download file name template")
 
 	cmd.Flags().StringSliceVarP(&opts.Include, include, "i", []string{}, "include files by extension (case-insensitive, based on file name). Example: -i mp4,mp3")
 	cmd.Flags().StringSliceVarP(&opts.Exclude, exclude, "e", []string{}, "exclude files by extension (case-insensitive, based on file name). Example: -e png,jpg")
 
 	cmd.Flags().StringVarP(&opts.Dir, dir, "d", "downloads", "specify the download directory. If the directory does not exist, it will be created automatically")
 	cmd.Flags().BoolVar(&opts.RewriteExt, "rewrite-ext", false, "rewrite file extension according to file header MIME")
-	// do not match extension, because some files' extension is corrected by --rewrite-ext flag
 	cmd.Flags().BoolVar(&opts.SkipSame, "skip-same", false, "skip files with the same name(without extension) and size")
 
 	cmd.Flags().BoolVar(&opts.Desc, "desc", false, "download files from the newest to the oldest ones (may affect resume download)")
@@ -62,16 +65,12 @@ func NewDownload() *cobra.Command {
 	cmd.Flags().BoolVar(&opts.Group, "group", false, "auto detect grouped message and download all of them")
 
 	cmd.Flags().Var(&opts.VideoQuality, "video-quality", "preferred video resolution for dl (e.g. 720p)")
+	cmd.Flags().StringVar(&opts.Format, consts.FlagFormat, dl.FormatText, "output format: [text, json]")
+	cmd.Flags().BoolVar(&opts.Preallocate, consts.FlagPreallocate, false, "preallocate temp file to full target size on creation")
 
-	// resume flags, if both false then ask user
+	// resume flags, if both false then ask user (auto-continue in json format)
 	cmd.Flags().BoolVar(&opts.Continue, _continue, false, "continue the last download directly")
 	cmd.Flags().BoolVar(&opts.Restart, restart, false, "restart the last download directly")
-
-	// serve flags
-	cmd.Flags().BoolVar(&opts.Serve, "serve", false, "serve the media files as a http server instead of downloading them with built-in downloader")
-	cmd.Flags().IntVar(&opts.Port, "port", 8080, "http server port")
-
-	_ = viper.BindPFlag(consts.FlagDlTemplate, cmd.Flags().Lookup(consts.FlagDlTemplate))
 
 	// completion and validation
 	_ = cmd.RegisterFlagCompletionFunc(file, completeExtFiles("json"))

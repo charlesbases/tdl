@@ -2,31 +2,43 @@ package dcpool
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"time"
 
+	"github.com/go-faster/errors"
 	"github.com/gotd/td/bin"
 	"github.com/gotd/td/telegram"
 	"github.com/gotd/td/tg"
 	"go.uber.org/multierr"
 	"go.uber.org/zap"
+	"golang.org/x/sync/singleflight"
 
 	"github.com/iyear/tdl/core/logctx"
 	"github.com/iyear/tdl/core/middlewares/takeout"
 )
 
 const (
-	defaultMaxFilePoolSize = int64(4)
-	defaultResetCooldown   = 5 * time.Second
-	dcCreateTimeout        = 15 * time.Second
-	unTakeoutTimeout       = 5 * time.Second
+	defaultResetCooldown = 5 * time.Second
+	dcCreateTimeout      = 15 * time.Second
+	unTakeoutTimeout     = 5 * time.Second
 )
 
-var testMode = false
+var (
+	testMode        = false
+	errStaleDCReset = errors.New("dc pool reset while dialing")
+)
 
 // EnableTestMode enables test mode, which disables takeout and pooling and directly returns original client.
 func EnableTestMode() {
 	testMode = true
+}
+
+// Options configures a DC connection pool without imposing hardcoded file-pool ceilings.
+type Options struct {
+	Size        int64
+	FileSize    int64 // <= 0 falls back to Size
+	Middlewares []telegram.Middleware
 }
 
 type Pool interface {
@@ -35,10 +47,13 @@ type Pool interface {
 	FileClient(ctx context.Context, dc int) *tg.Client
 	FileTakeout(ctx context.Context, dc int) *tg.Client
 	Default(ctx context.Context) *tg.Client
-	// ResetDC tears down cached pools for dc (subject to cooldown) so subsequent requests
-	// dial fresh connections through the currently active proxy node.
+	// ResetDC tears down both file and metadata pools for dc (subject to cooldown).
 	ResetDC(dc int) bool
-	// ResetDefault tears down cached pools for the home DC.
+	// ResetFileDC tears down only the file transfer pool for dc without disrupting metadata RPCs.
+	ResetFileDC(dc int) bool
+	// ResetMetadataDC tears down only the metadata pool for dc without disrupting active file streams.
+	ResetMetadataDC(dc int) bool
+	// ResetDefault tears down the metadata pool for the home DC.
 	ResetDefault() bool
 	Close() error
 }
@@ -46,34 +61,59 @@ type Pool interface {
 type pool struct {
 	api           *telegram.Client
 	size          int64
+	fileSize      int64
 	mu            *sync.Mutex
 	middlewares   []telegram.Middleware
 	resetCooldown time.Duration
+	dialFn        func(ctx context.Context, dc int, size int64) (telegram.CloseInvoker, error)
+	sf            singleflight.Group
 
 	invokers     map[int]tg.Invoker
 	closes       map[int]func() error
+	metaGen      map[int]uint64
+	metaInFlight map[int]int
+	lastMetaRst  map[int]time.Time
+
 	fileInvokers map[int]tg.Invoker
 	fileCloses   map[int]func() error
-	lastReset    map[int]time.Time
-	takeout      int64
-	closed       bool
+	fileGen      map[int]uint64
+	fileInFlight map[int]int
+	lastFileRst  map[int]time.Time
+
+	takeout int64
+	closed  bool
 
 	closingWG sync.WaitGroup
 }
 
 func NewPool(c *telegram.Client, size int64, middlewares ...telegram.Middleware) Pool {
-	return &pool{
+	return New(c, Options{
+		Size:        size,
+		Middlewares: middlewares,
+	})
+}
+
+func New(c *telegram.Client, opts Options) Pool {
+	p := &pool{
 		api:           c,
-		size:          size,
+		size:          opts.Size,
+		fileSize:      opts.FileSize,
 		mu:            &sync.Mutex{},
-		middlewares:   middlewares,
+		middlewares:   opts.Middlewares,
 		resetCooldown: defaultResetCooldown,
 		invokers:      make(map[int]tg.Invoker),
 		closes:        make(map[int]func() error),
+		metaGen:       make(map[int]uint64),
+		metaInFlight:  make(map[int]int),
+		lastMetaRst:   make(map[int]time.Time),
 		fileInvokers:  make(map[int]tg.Invoker),
 		fileCloses:    make(map[int]func() error),
-		lastReset:     make(map[int]time.Time),
+		fileGen:       make(map[int]uint64),
+		fileInFlight:  make(map[int]int),
+		lastFileRst:   make(map[int]time.Time),
 	}
+	p.dialFn = p.createDCInvoker
+	return p
 }
 
 func (p *pool) current() int {
@@ -81,10 +121,10 @@ func (p *pool) current() int {
 }
 
 func (p *pool) filePoolSize() int64 {
-	if p.size > 0 && p.size < defaultMaxFilePoolSize {
-		return p.size
+	if p.fileSize > 0 {
+		return p.fileSize
 	}
-	return defaultMaxFilePoolSize
+	return p.size
 }
 
 func (p *pool) Client(ctx context.Context, dc int) *tg.Client {
@@ -125,6 +165,19 @@ func (d defaultInvoker) Invoke(ctx context.Context, input bin.Encoder, output bi
 	return d.pool.getOrCreateInvoker(ctx, d.pool.current(), false).Invoke(ctx, input, output)
 }
 
+func (p *pool) poolKindMaps(file bool) (
+	invokers map[int]tg.Invoker,
+	closes map[int]func() error,
+	gens map[int]uint64,
+	inFlight map[int]int,
+	size int64,
+) {
+	if file {
+		return p.fileInvokers, p.fileCloses, p.fileGen, p.fileInFlight, p.filePoolSize()
+	}
+	return p.invokers, p.closes, p.metaGen, p.metaInFlight, p.size
+}
+
 func (p *pool) getOrCreateInvoker(ctx context.Context, dc int, file bool) tg.Invoker {
 	// self-hosted Telegram server can't properly handle pooling connections,
 	// so directly return original client
@@ -137,43 +190,76 @@ func (p *pool) getOrCreateInvoker(ctx context.Context, dc int, file bool) tg.Inv
 		p.mu.Unlock()
 		return p.api
 	}
-	invokers, closes := p.invokers, p.closes
-	size := p.size
-	if file {
-		invokers, closes = p.fileInvokers, p.fileCloses
-		size = p.filePoolSize()
-	}
+	invokers, closes, gens, inFlight, size := p.poolKindMaps(file)
 	if i, ok := invokers[dc]; ok {
 		p.mu.Unlock()
 		return i
 	}
+	gen := gens[dc]
 	p.mu.Unlock()
 
-	// 在锁外创建连接池，避免跨 DC 建连/授权迁移期间阻塞 ResetDC 或其他 DC 访问。
-	raw, err := p.createDCInvoker(ctx, dc, size)
-	if err != nil {
-		logctx.From(ctx).Error("create invoker", zap.Int("dc", dc), zap.Bool("file", file), zap.Error(err))
-		return p.api // degraded
-	}
-
-	wrapped := chainMiddlewares(raw, p.middlewares...)
-
-	p.mu.Lock()
-	if p.closed {
+	// 按 (file, dc, gen) 维度做 singleflight 去重：并发 worker 复用同一轮跨 DC 握手，
+	// 且独立超时 context 避免单个 worker 取消连坐其他等待方，世代号防止重置后的旧建连回写缓存。
+	sfKey := fmt.Sprintf("%t:%d:%d", file, dc, gen)
+	ch := p.sf.DoChan(sfKey, func() (any, error) {
+		p.mu.Lock()
+		if p.closed || gens[dc] != gen {
+			p.mu.Unlock()
+			return nil, errStaleDCReset
+		}
+		if existing, ok := invokers[dc]; ok {
+			p.mu.Unlock()
+			return existing, nil
+		}
+		inFlight[dc]++
 		p.mu.Unlock()
-		_ = raw.Close()
+
+		defer func() {
+			p.mu.Lock()
+			inFlight[dc]--
+			if inFlight[dc] <= 0 {
+				delete(inFlight, dc)
+			}
+			p.mu.Unlock()
+		}()
+
+		raw, err := p.dialFn(context.Background(), dc, size)
+		if err != nil {
+			return nil, err
+		}
+
+		wrapped := chainMiddlewares(raw, p.middlewares...)
+
+		p.mu.Lock()
+		if p.closed || gens[dc] != gen {
+			p.mu.Unlock()
+			_ = raw.Close()
+			return nil, errStaleDCReset
+		}
+		if existing, ok := invokers[dc]; ok {
+			p.mu.Unlock()
+			_ = raw.Close()
+			return existing, nil
+		}
+		closes[dc] = raw.Close
+		invokers[dc] = wrapped
+		p.mu.Unlock()
+
+		return wrapped, nil
+	})
+
+	select {
+	case <-ctx.Done():
 		return p.api
+	case res := <-ch:
+		if res.Err != nil {
+			if !errors.Is(res.Err, errStaleDCReset) {
+				logctx.From(ctx).Error("create invoker", zap.Int("dc", dc), zap.Bool("file", file), zap.Error(res.Err))
+			}
+			return p.api // degraded
+		}
+		return res.Val.(tg.Invoker)
 	}
-	if existing, ok := invokers[dc]; ok {
-		p.mu.Unlock()
-		_ = raw.Close()
-		return existing
-	}
-	closes[dc] = raw.Close
-	invokers[dc] = wrapped
-	p.mu.Unlock()
-
-	return wrapped
 }
 
 func (p *pool) createDCInvoker(ctx context.Context, dc int, size int64) (telegram.CloseInvoker, error) {
@@ -190,48 +276,85 @@ func (p *pool) ResetDefault() bool {
 	if testMode {
 		return false
 	}
-	return p.ResetDC(p.current())
+	return p.ResetMetadataDC(p.current())
 }
 
 func (p *pool) ResetDC(dc int) bool {
+	return p.resetDC(dc, true, true)
+}
+
+func (p *pool) ResetFileDC(dc int) bool {
+	return p.resetDC(dc, true, false)
+}
+
+func (p *pool) ResetMetadataDC(dc int) bool {
+	return p.resetDC(dc, false, true)
+}
+
+func (p *pool) resetDC(dc int, resetFile, resetMeta bool) bool {
 	if testMode {
 		return false
 	}
 
 	now := time.Now()
 	p.mu.Lock()
-	if last, ok := p.lastReset[dc]; ok && now.Sub(last) < p.resetCooldown {
+
+	var (
+		toClose []func() error
+		changed bool
+	)
+
+	if resetFile {
+		if last, ok := p.lastFileRst[dc]; !ok || now.Sub(last) >= p.resetCooldown {
+			c, hasCached := p.fileCloses[dc]
+			if hasCached || p.fileInFlight[dc] > 0 {
+				if hasCached {
+					toClose = append(toClose, c)
+					delete(p.fileCloses, dc)
+					delete(p.fileInvokers, dc)
+				}
+				p.fileGen[dc]++
+				p.lastFileRst[dc] = now
+				changed = true
+			}
+		}
+	}
+
+	if resetMeta {
+		if last, ok := p.lastMetaRst[dc]; !ok || now.Sub(last) >= p.resetCooldown {
+			c, hasCached := p.closes[dc]
+			if hasCached || p.metaInFlight[dc] > 0 {
+				if hasCached {
+					toClose = append(toClose, c)
+					delete(p.closes, dc)
+					delete(p.invokers, dc)
+				}
+				p.metaGen[dc]++
+				p.lastMetaRst[dc] = now
+				changed = true
+			}
+		}
+	}
+
+	if !changed {
 		p.mu.Unlock()
 		return false
 	}
 
-	var toClose []func() error
-	if c, ok := p.fileCloses[dc]; ok {
-		toClose = append(toClose, c)
-		delete(p.fileCloses, dc)
-		delete(p.fileInvokers, dc)
+	if len(toClose) > 0 {
+		p.closingWG.Add(1)
 	}
-	if c, ok := p.closes[dc]; ok {
-		toClose = append(toClose, c)
-		delete(p.closes, dc)
-		delete(p.invokers, dc)
-	}
-	if len(toClose) == 0 {
-		p.mu.Unlock()
-		return false
-	}
-
-	p.lastReset[dc] = now
-	p.closingWG.Add(1)
 	p.mu.Unlock()
 
-	// 异步关闭旧连接池并用 closingWG 托管，立即释放新节点重建路径且在 Close 时零协程泄漏。
-	go func() {
-		defer p.closingWG.Done()
-		for _, c := range toClose {
-			_ = c()
-		}
-	}()
+	if len(toClose) > 0 {
+		// 异步关闭旧连接池并用 closingWG 托管，立即释放新节点重建路径且在 Close 时零协程泄漏。
+		go func() {
+			defer p.closingWG.Done()
+			for _, c := range toClose {
+				_ = c()
+			}
+		}()
+	}
 
 	return true
 }
@@ -263,7 +386,8 @@ func (p *pool) Close() (err error) {
 	clear(p.invokers)
 	clear(p.fileCloses)
 	clear(p.fileInvokers)
-	clear(p.lastReset)
+	clear(p.lastMetaRst)
+	clear(p.lastFileRst)
 	p.mu.Unlock()
 
 	if untakeoutInvoker != nil {

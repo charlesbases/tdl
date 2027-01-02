@@ -4,13 +4,16 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"os"
+	"strings"
+	"time"
 
 	"github.com/AlecAivazis/survey/v2"
 	"github.com/fatih/color"
 	"github.com/go-faster/errors"
 	"github.com/gotd/td/telegram"
 	"github.com/gotd/td/telegram/peers"
-	"github.com/spf13/viper"
 	"go.uber.org/multierr"
 	"go.uber.org/zap"
 
@@ -19,7 +22,6 @@ import (
 	"github.com/iyear/tdl/core/logctx"
 	"github.com/iyear/tdl/core/storage"
 	"github.com/iyear/tdl/core/tclient"
-	"github.com/iyear/tdl/pkg/consts"
 	"github.com/iyear/tdl/pkg/key"
 	"github.com/iyear/tdl/pkg/prog"
 	"github.com/iyear/tdl/pkg/tmessage"
@@ -39,13 +41,21 @@ type Options struct {
 	Takeout      bool
 	Group        bool // auto detect grouped message
 	VideoQuality VideoQuality
+	Preallocate  bool
+	Format       string // "text" (default) or "json" (NDJSON)
+	Output       io.Writer
 
 	// resume opts
 	Continue, Restart bool
 
-	// serve
-	Serve bool
-	Port  int
+	// runtime transfer parameters injected by caller
+	PoolSize          int
+	FilePoolSize      int
+	Threads           int
+	Limit             int
+	Delay             time.Duration
+	ReconnectTimeout  time.Duration
+	DisableProgressPS bool
 }
 
 type parser struct {
@@ -54,9 +64,19 @@ type parser struct {
 }
 
 func Run(ctx context.Context, c *telegram.Client, kvd storage.Storage, opts Options) (rerr error) {
-	pool := dcpool.NewPool(c,
-		int64(viper.GetInt(consts.FlagPoolSize)),
-		tclient.NewDefaultMiddlewares(ctx, viper.GetDuration(consts.FlagReconnectTimeout))...)
+	format := strings.ToLower(strings.TrimSpace(opts.Format))
+	if format == "" {
+		format = FormatText
+	}
+	if format != FormatText && format != FormatJSON {
+		return errors.Errorf("unsupported format %q (want %q or %q)", opts.Format, FormatText, FormatJSON)
+	}
+
+	pool := dcpool.New(c, dcpool.Options{
+		Size:        int64(opts.PoolSize),
+		FileSize:    int64(opts.FilePoolSize),
+		Middlewares: tclient.NewDefaultMiddlewares(ctx, opts.ReconnectTimeout),
+	})
 	defer multierr.AppendInvoke(&rerr, multierr.Close(pool))
 
 	parsers := []parser{
@@ -71,25 +91,67 @@ func Run(ctx context.Context, c *telegram.Client, kvd storage.Storage, opts Opti
 		zap.Any("dialogs", dialogs))
 
 	selector := newMediaSelector(ctx, c.API(), opts.VideoQuality)
-	if opts.Serve {
-		return serve(ctx, kvd, pool, dialogs, opts.Port, opts.Takeout, selector)
-	}
-
 	manager := peers.Options{Storage: storage.NewPeers(kvd)}.Build(pool.Default(ctx))
 
-	it, err := newIter(pool, manager, dialogs, opts, viper.GetDuration(consts.FlagDelay))
+	it, err := newIter(pool, manager, dialogs, opts, opts.Delay)
 	if err != nil {
 		return err
 	}
 	it.media = selector
 
+	jsonMode := format == FormatJSON
+	resumedCount := 0
 	if !opts.Restart {
-		// resume download and ask user to continue
-		if err = resume(ctx, kvd, it, !opts.Continue); err != nil {
+		// JSON 机制模式绝不触发终端交互提问，自动续传已有进度。
+		resumedCount, err = resume(ctx, kvd, it, !opts.Continue && !jsonMode, jsonMode)
+		if err != nil {
 			return err
 		}
-	} else {
+	} else if !jsonMode {
 		color.Yellow("Restart download by 'restart' flag")
+	}
+
+	threads := opts.Threads
+	if threads <= 0 {
+		threads = 4
+	}
+	limit := opts.Limit
+	if limit <= 0 {
+		limit = 2
+	}
+
+	logctx.From(ctx).Info("Start download",
+		zap.String("dir", opts.Dir),
+		zap.String("format", format),
+		zap.Bool("preallocate", opts.Preallocate),
+		zap.Bool("rewrite_ext", opts.RewriteExt),
+		zap.Bool("skip_same", opts.SkipSame),
+		zap.Int("threads", threads),
+		zap.Int("limit", limit))
+
+	if jsonMode {
+		out := opts.Output
+		if out == nil {
+			out = os.Stdout
+		}
+		jp := newJSONProgress(out, it, opts)
+		defer func() {
+			saveCtx := context.WithoutCancel(ctx)
+			if rerr != nil || jp.Failed() > 0 {
+				multierr.AppendInto(&rerr, saveProgress(saveCtx, kvd, it))
+			} else {
+				multierr.AppendInto(&rerr, kvd.Delete(saveCtx, key.Resume(it.Fingerprint())))
+			}
+			jp.EmitSummary(it.Total(), len(it.Finished()), jp.Failed(), it.SkippedDeleted())
+		}()
+
+		jp.EmitStart(it.Total(), resumedCount)
+		return downloader.New(downloader.Options{
+			Pool:     pool,
+			Threads:  threads,
+			Iter:     it,
+			Progress: jp,
+		}).Download(ctx, limit)
 	}
 
 	dlProgress := prog.New(utils.Byte.FormatBinaryBytes)
@@ -98,7 +160,7 @@ func Run(ctx context.Context, c *telegram.Client, kvd storage.Storage, opts Opti
 
 	monitorCtx, cancelMonitor := context.WithCancel(ctx)
 	var waitPS func()
-	if !viper.GetBool(consts.FlagDisableProgressPS) {
+	if !opts.DisableProgressPS {
 		waitPS = pinned.StartPS(monitorCtx)
 	}
 
@@ -113,21 +175,6 @@ func Run(ctx context.Context, c *telegram.Client, kvd storage.Storage, opts Opti
 	}()
 	waitMonitor := progHandler.StartMonitor(monitorCtx)
 
-	options := downloader.Options{
-		Pool:     pool,
-		Threads:  viper.GetInt(consts.FlagThreads),
-		Iter:     it,
-		Progress: progHandler,
-	}
-	limit := viper.GetInt(consts.FlagLimit)
-
-	logctx.From(ctx).Info("Start download",
-		zap.String("dir", opts.Dir),
-		zap.Bool("rewrite_ext", opts.RewriteExt),
-		zap.Bool("skip_same", opts.SkipSame),
-		zap.Int("threads", options.Threads),
-		zap.Int("limit", limit))
-
 	color.Green("All files will be downloaded to '%s' dir", opts.Dir)
 
 	prog.Start(dlProgress)
@@ -140,21 +187,23 @@ func Run(ctx context.Context, c *telegram.Client, kvd storage.Storage, opts Opti
 		prog.Wait(ctx, dlProgress)
 
 		// Notify user if any messages were skipped due to deletion
-		// This is deferred to ensure it shows after progress rendering completes
 		if skipped := it.SkippedDeleted(); skipped > 0 {
 			deletedIDs := it.DeletedIDs()
 			if len(deletedIDs) <= 5 {
-				// Show all IDs if 5 or fewer
 				color.Yellow("⚠️  %d message(s) were skipped because they were deleted: %v", skipped, deletedIDs)
 			} else {
-				// Show first 5 and indicate there are more
 				color.Yellow("⚠️  %d message(s) were skipped because they were deleted: %v... and %d more",
 					skipped, deletedIDs[:5], len(deletedIDs)-5)
 			}
 		}
 	}()
 
-	return downloader.New(options).Download(ctx, limit)
+	return downloader.New(downloader.Options{
+		Pool:     pool,
+		Threads:  threads,
+		Iter:     it,
+		Progress: progHandler,
+	}).Download(ctx, limit)
 }
 
 func collectDialogs(ctx context.Context, pool dcpool.Pool, parsers []parser) ([][]*tmessage.Dialog, error) {
@@ -174,26 +223,26 @@ func collectDialogs(ctx context.Context, pool dcpool.Pool, parsers []parser) ([]
 	return dialogs, nil
 }
 
-func resume(ctx context.Context, kvd storage.Storage, iter *iter, ask bool) error {
+func resume(ctx context.Context, kvd storage.Storage, iter *iter, ask, silent bool) (int, error) {
 	logctx.From(ctx).Debug("Check resume key",
 		zap.String("fingerprint", iter.Fingerprint()))
 
 	b, err := kvd.Get(ctx, key.Resume(iter.Fingerprint()))
 	if err != nil && !errors.Is(err, storage.ErrNotFound) {
-		return err
+		return 0, err
 	}
 	if len(b) == 0 { // no progress
-		return nil
+		return 0, nil
 	}
 
 	finished := make(map[int]struct{})
 	if err = json.Unmarshal(b, &finished); err != nil {
-		return err
+		return 0, err
 	}
 
 	// finished is empty, no need to resume
 	if len(finished) == 0 {
-		return nil
+		return 0, nil
 	}
 
 	confirm := false
@@ -202,10 +251,12 @@ func resume(ctx context.Context, kvd storage.Storage, iter *iter, ask bool) erro
 		if err = survey.AskOne(&survey.Confirm{
 			Message: color.YellowString(resumeStr + "?"),
 		}, &confirm); err != nil {
-			return err
+			return 0, err
 		}
 	} else {
-		color.Yellow(resumeStr)
+		if !silent {
+			color.Yellow(resumeStr)
+		}
 		confirm = true
 	}
 
@@ -214,11 +265,11 @@ func resume(ctx context.Context, kvd storage.Storage, iter *iter, ask bool) erro
 
 	if !confirm {
 		// clear resume key
-		return kvd.Delete(ctx, key.Resume(iter.Fingerprint()))
+		return 0, kvd.Delete(ctx, key.Resume(iter.Fingerprint()))
 	}
 
 	iter.SetFinished(finished)
-	return nil
+	return len(finished), nil
 }
 
 func saveProgress(ctx context.Context, kvd storage.Storage, it *iter) error {

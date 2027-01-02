@@ -1,20 +1,20 @@
 package login
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-faster/errors"
 	"github.com/gotd/td/tg"
 	"github.com/gotd/td/tgerr"
-	"github.com/spf13/viper"
 	"go.uber.org/zap"
 
 	"github.com/iyear/tdl/core/logctx"
 	"github.com/iyear/tdl/core/storage"
-	"github.com/iyear/tdl/pkg/consts"
 	"github.com/iyear/tdl/pkg/key"
 	"github.com/iyear/tdl/pkg/kv"
 	"github.com/iyear/tdl/pkg/tclient"
@@ -24,6 +24,12 @@ const (
 	whoamiProbeTimeout     = 10 * time.Second
 	whoamiReconnectTimeout = 5 * time.Second
 )
+
+type WhoamiOptions struct {
+	Namespace string
+	Proxy     string
+	NTP       string
+}
 
 type AccountInfo struct {
 	ID        int64  `json:"id,omitempty"`
@@ -87,20 +93,106 @@ func isUnauthorizedError(err error) bool {
 	)
 }
 
-func Whoami(ctx context.Context) (WhoamiResult, error) {
-	kvd, err := kv.From(ctx).Open(viper.GetString(consts.FlagNamespace))
+// overlayKV keeps whoami's online probe non-mutating against read-only storage so
+// gotd's internal StoreSession calls never fail or require a bbolt write lock.
+type overlayKV struct {
+	base storage.Storage
+	mu   sync.RWMutex
+	mem  map[string][]byte
+	del  map[string]struct{}
+}
+
+func newOverlayKV(base storage.Storage) *overlayKV {
+	return &overlayKV{
+		base: base,
+		mem:  make(map[string][]byte),
+		del:  make(map[string]struct{}),
+	}
+}
+
+func (o *overlayKV) Get(ctx context.Context, k string) ([]byte, error) {
+	o.mu.RLock()
+	if _, deleted := o.del[k]; deleted {
+		o.mu.RUnlock()
+		return nil, storage.ErrNotFound
+	}
+	if v, ok := o.mem[k]; ok {
+		o.mu.RUnlock()
+		return bytes.Clone(v), nil
+	}
+	o.mu.RUnlock()
+	return o.base.Get(ctx, k)
+}
+
+func (o *overlayKV) Set(_ context.Context, k string, v []byte) error {
+	o.mu.Lock()
+	delete(o.del, k)
+	o.mem[k] = bytes.Clone(v)
+	o.mu.Unlock()
+	return nil
+}
+
+func (o *overlayKV) Delete(_ context.Context, k string) error {
+	o.mu.Lock()
+	delete(o.mem, k)
+	o.del[k] = struct{}{}
+	o.mu.Unlock()
+	return nil
+}
+
+// lazyWriteKV defers upgrading from read-only to read-write storage until a mutation is actually needed.
+type lazyWriteKV struct {
+	stg kv.Storage
+	ns  string
+	ro  storage.Storage
+
+	once sync.Once
+	rw   storage.Storage
+	err  error
+}
+
+func (l *lazyWriteKV) Get(ctx context.Context, k string) ([]byte, error) {
+	return l.ro.Get(ctx, k)
+}
+
+func (l *lazyWriteKV) openRW() (storage.Storage, error) {
+	l.once.Do(func() {
+		l.rw, l.err = l.stg.Open(l.ns)
+	})
+	return l.rw, l.err
+}
+
+func (l *lazyWriteKV) Set(ctx context.Context, k string, v []byte) error {
+	rw, err := l.openRW()
+	if err != nil {
+		return err
+	}
+	return rw.Set(ctx, k, v)
+}
+
+func (l *lazyWriteKV) Delete(ctx context.Context, k string) error {
+	rw, err := l.openRW()
+	if err != nil {
+		return err
+	}
+	return rw.Delete(ctx, k)
+}
+
+func Whoami(ctx context.Context, stg kv.Storage, opts WhoamiOptions) (WhoamiResult, error) {
+	roKV, err := kv.OpenReadOnly(stg, opts.Namespace)
 	if err != nil {
 		return WhoamiResult{}, errors.Wrap(err, "open kv")
 	}
+	persistKV := &lazyWriteKV{stg: stg, ns: opts.Namespace, ro: roKV}
 
-	cached, hasCached := loadAccount(ctx, kvd)
-	rawSession, err := storage.NewSession(kvd, false).LoadSession(ctx)
+	cached, hasCached := loadAccount(ctx, roKV)
+	rawSession, err := storage.NewSession(roKV, false).LoadSession(ctx)
 	if err != nil {
 		return WhoamiResult{}, errors.Wrap(err, "load session")
 	}
 	if len(rawSession) == 0 {
 		if hasCached {
-			_ = kvd.Delete(ctx, key.Account())
+			_ = persistKV.Delete(ctx, key.Account())
 		}
 		return WhoamiResult{LoggedIn: false, Verified: true}, nil
 	}
@@ -109,18 +201,18 @@ func Whoami(ctx context.Context) (WhoamiResult, error) {
 	defer cancel()
 
 	client, err := tclient.New(probeCtx, tclient.Options{
-		KV:               kvd,
-		Proxy:            viper.GetString(consts.FlagProxy),
-		NTP:              viper.GetString(consts.FlagNTP),
+		KV:               newOverlayKV(roKV),
+		Proxy:            opts.Proxy,
+		NTP:              opts.NTP,
 		ReconnectTimeout: whoamiReconnectTimeout,
 	}, false)
 	if err != nil {
-		return resolveWhoami(ctx, kvd, cached, hasCached, func(context.Context) (*tg.User, bool, error) {
+		return resolveWhoami(ctx, persistKV, cached, hasCached, func(context.Context) (*tg.User, bool, error) {
 			return nil, false, err
 		}), nil
 	}
 
-	return resolveWhoami(ctx, kvd, cached, hasCached, func(ctx context.Context) (*tg.User, bool, error) {
+	return resolveWhoami(ctx, persistKV, cached, hasCached, func(ctx context.Context) (*tg.User, bool, error) {
 		var (
 			user       *tg.User
 			authorized bool
@@ -149,7 +241,10 @@ func resolveWhoami(
 	if err == nil {
 		if authorized && user != nil {
 			info := accountFromUser(user, cached.LoginType)
-			saveAccount(ctx, kvd, info)
+			// 仅当缓存发生变化时才落盘，避免每次 whoami 触发 bbolt 写锁与刷盘。
+			if !hasCached || cached != info {
+				saveAccount(ctx, kvd, info)
+			}
 			return WhoamiResult{
 				LoggedIn:  true,
 				Verified:  true,
@@ -159,12 +254,16 @@ func resolveWhoami(
 				LoginType: info.LoginType,
 			}
 		}
-		_ = kvd.Delete(ctx, key.Account())
+		if hasCached {
+			_ = kvd.Delete(ctx, key.Account())
+		}
 		return WhoamiResult{LoggedIn: false, Verified: true}
 	}
 
 	if isUnauthorizedError(err) {
-		_ = kvd.Delete(ctx, key.Account())
+		if hasCached {
+			_ = kvd.Delete(ctx, key.Account())
+		}
 		return WhoamiResult{LoggedIn: false, Verified: true}
 	}
 

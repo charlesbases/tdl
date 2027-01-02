@@ -6,23 +6,18 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
-	"io"
 	"maps"
-	"net"
 	"os"
 	"path/filepath"
 	"sort"
-	"strings"
 	"sync"
 	"text/template"
 	"time"
 
 	"github.com/go-faster/errors"
 	"github.com/gotd/td/constant"
-	"github.com/gotd/td/pool"
 	"github.com/gotd/td/telegram/peers"
 	"github.com/gotd/td/tg"
-	"github.com/gotd/td/tgerr"
 	"go.uber.org/atomic"
 	"go.uber.org/zap"
 
@@ -30,6 +25,7 @@ import (
 	"github.com/iyear/tdl/core/downloader"
 	"github.com/iyear/tdl/core/logctx"
 	"github.com/iyear/tdl/core/tmedia"
+	"github.com/iyear/tdl/core/transport"
 	"github.com/iyear/tdl/core/util/fsutil"
 	"github.com/iyear/tdl/core/util/tutil"
 	"github.com/iyear/tdl/pkg/filterMap"
@@ -50,7 +46,7 @@ var (
 func retryMetadata(ctx context.Context, dcPool dcpool.Pool, fn func() error) error {
 	for attempt := 1; ; attempt++ {
 		err := fn()
-		if err == nil || ctx.Err() != nil || !isTransientMetadataError(err) {
+		if err == nil || ctx.Err() != nil || !transport.IsTransientMetadataError(err) {
 			return err
 		}
 
@@ -58,91 +54,17 @@ func retryMetadata(ctx context.Context, dcPool dcpool.Pool, fn func() error) err
 			dcPool.ResetDefault()
 		}
 
-		wait := metadataBackoffDelay(err, attempt)
+		wait := transport.BackoffDelay(err, attempt, metadataMinBackoff, metadataMaxBackoff)
 		logctx.From(ctx).Warn("Metadata request failed, retrying",
 			zap.Int("attempt", attempt),
 			zap.Duration("next_retry_in", wait),
 			zap.Error(err),
 		)
 
-		timer := time.NewTimer(wait)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return ctx.Err()
-		case <-timer.C:
+		if err := transport.Sleep(ctx, wait); err != nil {
+			return err
 		}
 	}
-}
-
-func metadataBackoffDelay(err error, attempt int) time.Duration {
-	if fw, ok := tgerr.AsFloodWait(err); ok && fw > 0 {
-		return fw
-	}
-	delay := metadataMinBackoff
-	for i := 1; i < attempt && delay < metadataMaxBackoff; i++ {
-		delay *= 2
-		if delay > metadataMaxBackoff {
-			delay = metadataMaxBackoff
-		}
-	}
-	return delay
-}
-
-func isTransientMetadataError(err error) bool {
-	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, tutil.ErrMessageDeleted) {
-		return false
-	}
-	if errors.Is(err, context.DeadlineExceeded) ||
-		errors.Is(err, io.EOF) ||
-		errors.Is(err, io.ErrUnexpectedEOF) ||
-		errors.Is(err, pool.ErrConnDead) {
-		return true
-	}
-
-	var netErr net.Error
-	if errors.As(err, &netErr) {
-		return true
-	}
-
-	if rpcErr, ok := tgerr.As(err); ok {
-		if rpcErr.Code >= 500 || rpcErr.Code == -503 || rpcErr.Code == 420 {
-			return true
-		}
-		return rpcErr.IsOneOf(
-			"FLOOD_WAIT",
-			"FLOOD_PREMIUM_WAIT",
-			"CONNECTION_LAYER_INVALID",
-			"CONNECTION_NOT_INITED",
-			"TIMEOUT",
-			"Timedout",
-			"RPC_CALL_FAIL",
-			"RPC_MCGET_FAIL",
-			"WORKER_BUSY_TOO_LONG_RETRY",
-			"No workers running",
-			"memory limit exit",
-		)
-	}
-
-	// 识别 gotd/代理传输层包装后的瞬态断连文本，避免把本地无效链接或文件不存在误判为可重试错误。
-	msg := strings.ToLower(err.Error())
-	for _, token := range []string{
-		"engine forcibly closed",
-		"engine was closed",
-		"connection reset",
-		"broken pipe",
-		"dial proxy",
-		"proxy connect",
-		"dc closed",
-		"wsarecv",
-		"wsasend",
-		"unexpected eof",
-	} {
-		if strings.Contains(msg, token) {
-			return true
-		}
-	}
-	return false
 }
 
 type fileTemplate struct {
@@ -175,13 +97,15 @@ type iter struct {
 	finished          map[int]struct{}
 	fingerprint       string
 	seenAlbumMessages map[albumMessageKey]struct{}
-	// This param is kept for potential future use but is currently unused.
-	// preSum       []int
-	logicalPos   int // logical position for finished tracking
-	dialogIndex  int // physical position: current dialog in dialogs array
-	messageIndex int // physical position: current message in dialog.Messages array
+	logicalPos        int // logical position for finished tracking
+	dialogIndex       int // physical position: current dialog in dialogs array
+	messageIndex      int // physical position: current message in dialog.Messages array
 
-	// TODO(Hexa): counter is de facto not be used in the codebase, but I perfer to reserve it. The key point is whether it still needs to be atomic or not.
+	// 同 dialog 复用 Peer 并按 100 条批量预取消息，消除逐条 RPC 往返。
+	cachedDialogIdx int
+	cachedPeer      peers.Peer
+	prefetched      map[int]*tg.Message
+
 	counter        *atomic.Int64
 	skippedDeleted *atomic.Int64 // count of skipped deleted messages
 	deletedIDs     []string      // IDs of deleted messages (format: "dialogID/messageID")
@@ -225,16 +149,15 @@ func newIter(pool dcpool.Pool, manager *peers.Manager, dialog [][]*tmessage.Dial
 		finished:          make(map[int]struct{}),
 		fingerprint:       fingerprint(dialogs, opts.VideoQuality),
 		seenAlbumMessages: make(map[albumMessageKey]struct{}),
-		// This param is kept for potential future use but is currently unused.
-		// preSum:       preSum(dialogs),
-		logicalPos:     0,
-		dialogIndex:    0,
-		messageIndex:   0,
-		counter:        atomic.NewInt64(-1),
-		skippedDeleted: atomic.NewInt64(0),
-		deletedIDs:     make([]string, 0),
-		elem:           make(chan downloader.Elem, 10), // grouped message buffer
-		err:            nil,
+		logicalPos:        0,
+		dialogIndex:       0,
+		messageIndex:      0,
+		cachedDialogIdx:   -1,
+		counter:           atomic.NewInt64(-1),
+		skippedDeleted:    atomic.NewInt64(0),
+		deletedIDs:        make([]string, 0),
+		elem:              make(chan downloader.Elem, 10), // grouped message buffer
+		err:               nil,
 	}, nil
 }
 
@@ -248,7 +171,10 @@ func (i *iter) Next(ctx context.Context) bool {
 
 	// if delay is set, sleep for a while for each iteration
 	if i.delay > 0 && (i.dialogIndex+i.messageIndex) > 0 { // skip first delay
-		time.Sleep(i.delay)
+		if err := transport.Sleep(ctx, i.delay); err != nil {
+			i.err = err
+			return false
+		}
 	}
 
 	if len(i.elem) > 0 { // there are messages(grouped) in channel that not processed
@@ -274,10 +200,13 @@ func (i *iter) process(ctx context.Context) (ret bool, skip bool) {
 		return false, false
 	}
 
-	peer, msg := i.dialogs[i.dialogIndex].Peer, i.dialogs[i.dialogIndex].Messages[i.messageIndex]
+	dlg := i.dialogs[i.dialogIndex]
+	peer, msg := dlg.Peer, dlg.Messages[i.messageIndex]
 
 	// Record current logical position before processing
 	startLogicalPos := i.logicalPos
+	curDialogIdx := i.dialogIndex
+	curMsgIdx := i.messageIndex
 
 	// Defer physical position increment
 	defer func() {
@@ -288,10 +217,7 @@ func (i *iter) process(ctx context.Context) (ret bool, skip bool) {
 	}()
 
 	// Fast path: skip messages already finished in a prior run without resolving
-	// them via the Telegram API. Resuming a large download with --continue used
-	// to stall here, because every finished message still triggered a
-	// messages.GetHistory request (FromInputPeer + GetSingleMessage) before
-	// reaching the finished check below.
+	// them via the Telegram API.
 	//
 	// Restricted to non-group mode: group mode advances logicalPos by the album
 	// size, which is only known after fetching the message, so skipping here
@@ -303,35 +229,19 @@ func (i *iter) process(ctx context.Context) (ret bool, skip bool) {
 		}
 	}
 
-	var (
-		from    peers.Peer
-		message *tg.Message
-	)
-	if err := retryMetadata(ctx, i.pool, func() error {
-		var rerr error
-		from, rerr = i.manager.FromInputPeer(ctx, peer)
-		return rerr
-	}); err != nil {
-		i.err = errors.Wrap(err, "resolve from input peer")
-		return false, false
-	}
-	if err := retryMetadata(ctx, i.pool, func() error {
-		var rerr error
-		message, rerr = tutil.GetSingleMessage(ctx, i.pool.Default(ctx), peer, msg)
-		return rerr
-	}); err != nil {
-		// Check if the error is due to a deleted message
+	from, message, err := i.resolveMessageLocked(ctx, curDialogIdx, dlg, curMsgIdx, startLogicalPos)
+	if err != nil {
 		if errors.Is(err, tutil.ErrMessageDeleted) {
 			logctx.From(ctx).Info("Message may be deleted, skipping",
 				zap.Int64("dialog_id", tutil.GetInputPeerID(peer)),
 				zap.Int("message_id", msg),
 			)
-			i.skippedDeleted.Inc()                                                                     // increment skipped deleted counter
-			i.deletedIDs = append(i.deletedIDs, fmt.Sprintf("%d/%d", tutil.GetInputPeerID(peer), msg)) // track deleted message ID
-			i.logicalPos++                                                                             // increment logical position for skipped message
+			i.skippedDeleted.Inc()
+			i.deletedIDs = append(i.deletedIDs, fmt.Sprintf("%d/%d", tutil.GetInputPeerID(peer), msg))
+			i.logicalPos++
 			return false, true
 		}
-		i.err = errors.Wrap(err, "resolve message")
+		i.err = err
 		return false, false
 	}
 
@@ -348,6 +258,79 @@ func (i *iter) process(ctx context.Context) (ret bool, skip bool) {
 	ret, skip = i.processSingle(ctx, message, from, startLogicalPos)
 	i.logicalPos++ // increment logical position after processing
 	return ret, skip
+}
+
+func (i *iter) resolveMessageLocked(
+	ctx context.Context,
+	dialogIdx int,
+	dlg *tmessage.Dialog,
+	msgIdx int,
+	startLogicalPos int,
+) (peers.Peer, *tg.Message, error) {
+	if i.cachedPeer == nil || i.cachedDialogIdx != dialogIdx {
+		var from peers.Peer
+		if err := retryMetadata(ctx, i.pool, func() error {
+			var rerr error
+			from, rerr = i.manager.FromInputPeer(ctx, dlg.Peer)
+			return rerr
+		}); err != nil {
+			return nil, nil, errors.Wrap(err, "resolve from input peer")
+		}
+		i.cachedDialogIdx = dialogIdx
+		i.cachedPeer = from
+		i.prefetched = make(map[int]*tg.Message)
+	}
+
+	msgID := dlg.Messages[msgIdx]
+	if msg, cached := i.prefetched[msgID]; cached {
+		delete(i.prefetched, msgID)
+		if msg == nil {
+			return nil, nil, fmt.Errorf("the message %d/%d: %w", tutil.GetInputPeerID(dlg.Peer), msgID, tutil.ErrMessageDeleted)
+		}
+		return i.cachedPeer, msg, nil
+	}
+
+	ids := collectBatchMessageIDs(dlg.Messages, msgIdx, startLogicalPos, i.finished, i.opts.Group, tutil.MaxMessagesBatchSize)
+	var batch map[int]*tg.Message
+	if err := retryMetadata(ctx, i.pool, func() error {
+		var rerr error
+		batch, rerr = tutil.GetMessagesBatch(ctx, i.pool.Default(ctx), dlg.Peer, ids)
+		return rerr
+	}); err != nil {
+		return nil, nil, errors.Wrap(err, "resolve message batch")
+	}
+
+	for _, id := range ids {
+		i.prefetched[id] = batch[id] // nil 表示缺失/已删除，避免同批重复查
+	}
+
+	msg := i.prefetched[msgID]
+	delete(i.prefetched, msgID)
+	if msg == nil {
+		return nil, nil, fmt.Errorf("the message %d/%d: %w", tutil.GetInputPeerID(dlg.Peer), msgID, tutil.ErrMessageDeleted)
+	}
+	return i.cachedPeer, msg, nil
+}
+
+func collectBatchMessageIDs(
+	messages []int,
+	startIdx int,
+	startLogicalPos int,
+	finished map[int]struct{},
+	group bool,
+	limit int,
+) []int {
+	ids := make([]int, 0, min(limit, len(messages)-startIdx))
+	for idx := startIdx; idx < len(messages) && len(ids) < limit; idx++ {
+		if !group {
+			pos := startLogicalPos + (idx - startIdx)
+			if _, done := finished[pos]; done {
+				continue
+			}
+		}
+		ids = append(ids, messages[idx])
+	}
+	return ids
 }
 
 func (i *iter) processSingle(ctx context.Context, message *tg.Message, from peers.Peer, logicalPos int) (bool, bool) {
@@ -449,7 +432,6 @@ func (i *iter) processGrouped(ctx context.Context, message *tg.Message, from pee
 
 		// if processSingle encounters a fatal error (not just skip), propagate it
 		if !ret && !skip {
-			// i.err should already be set by processSingle
 			return false, false
 		}
 
@@ -518,12 +500,6 @@ func (i *iter) DeletedIDs() []string {
 	return i.deletedIDs
 }
 
-// positionToLogicalIndex converts physical position (dialogIndex, messageIndex) to logical index
-// This method is kept for potential future use but is currently unused.
-// func (i *iter) positionToLogicalIndex(dialogIdx, messageIdx int) int {
-// 	return i.preSum[dialogIdx] + messageIdx
-// }
-
 func flatDialogs(dialogs [][]*tmessage.Dialog) []*tmessage.Dialog {
 	res := make([]*tmessage.Dialog, 0)
 	for _, d := range dialogs {
@@ -550,16 +526,6 @@ func sortDialogs(dialogs []*tmessage.Dialog, desc bool) {
 		})
 	}
 }
-
-// preSum of dialogs
-// This method is kept for potential future use but is currently unused.
-// func preSum(dialogs []*tmessage.Dialog) []int {
-// 	sum := make([]int, len(dialogs)+1)
-// 	for i, m := range dialogs {
-// 		sum[i+1] = sum[i] + len(m.Messages)
-// 	}
-// 	return sum
-// }
 
 func fingerprint(dialogs []*tmessage.Dialog, quality VideoQuality) string {
 	endian := binary.BigEndian

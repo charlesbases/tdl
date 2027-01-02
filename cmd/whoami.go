@@ -9,10 +9,9 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/iyear/tdl/app/login"
-	"github.com/iyear/tdl/core/logctx"
 )
 
-func NewWhoami() *cobra.Command {
+func NewWhoami(rt *Runtime) *cobra.Command {
 	var asJSON bool
 
 	cmd := &cobra.Command{
@@ -20,7 +19,25 @@ func NewWhoami() *cobra.Command {
 		Short:   "Show current logged-in Telegram account",
 		GroupID: groupAccount.ID,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			res, err := login.Whoami(logctx.Named(cmd.Context(), "whoami"))
+			ctx := cmd.Context()
+			if rt.cfg.Debug {
+				var err error
+				ctx, err = rt.WithLogger(ctx, "whoami")
+				if err != nil {
+					return err
+				}
+			}
+
+			stg, err := rt.OpenStorage(false)
+			if err != nil {
+				return err
+			}
+
+			res, err := login.Whoami(ctx, stg, login.WhoamiOptions{
+				Namespace: rt.cfg.Namespace,
+				Proxy:     rt.cfg.Proxy,
+				NTP:       rt.cfg.NTP,
+			})
 			if err != nil {
 				return err
 			}

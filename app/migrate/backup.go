@@ -13,8 +13,8 @@ import (
 	"github.com/iyear/tdl/pkg/kv"
 )
 
-func Backup(ctx context.Context, dst string) (rerr error) {
-	meta, err := kv.From(ctx).MigrateTo()
+func Backup(_ context.Context, stg kv.Storage, dst string) (rerr error) {
+	meta, err := stg.MigrateTo()
 	if err != nil {
 		return errors.Wrap(err, "read metadata")
 	}

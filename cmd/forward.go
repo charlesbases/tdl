@@ -10,11 +10,10 @@ import (
 
 	"github.com/iyear/tdl/app/forward"
 	"github.com/iyear/tdl/core/forwarder"
-	"github.com/iyear/tdl/core/logctx"
 	"github.com/iyear/tdl/core/storage"
 )
 
-func NewForward() *cobra.Command {
+func NewForward(rt *Runtime) *cobra.Command {
 	var opts forward.Options
 
 	cmd := &cobra.Command{
@@ -22,8 +21,14 @@ func NewForward() *cobra.Command {
 		Short:   "Forward messages with automatic fallback and message routing",
 		GroupID: groupTools.ID,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return tRun(cmd.Context(), func(ctx context.Context, c *telegram.Client, kvd storage.Storage) error {
-				return forward.Run(logctx.Named(ctx, "forward"), c, kvd, opts)
+			opts.PoolSize = rt.cfg.PoolSize
+			opts.Threads = rt.cfg.Threads
+			opts.Delay = rt.cfg.Delay
+			opts.ReconnectTimeout = rt.cfg.ReconnectTimeout
+			opts.DisableProgressPS = rt.cfg.DisableProgressPS
+
+			return rt.RunClient(cmd.Context(), "forward", func(ctx context.Context, c *telegram.Client, kvd storage.Storage) error {
+				return forward.Run(ctx, c, kvd, opts)
 			})
 		},
 	}

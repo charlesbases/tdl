@@ -61,6 +61,14 @@ func (p *stubPool) ResetDC(dc int) bool {
 	return false
 }
 
+func (p *stubPool) ResetFileDC(dc int) bool {
+	return p.ResetDC(dc)
+}
+
+func (p *stubPool) ResetMetadataDC(dc int) bool {
+	return p.ResetDC(dc)
+}
+
 func (p *stubPool) ResetDefault() bool {
 	return p.ResetDC(0)
 }
@@ -627,4 +635,64 @@ func TestDownloadResetDCThreshold(t *testing.T) {
 		require.NoError(t, dl.Download(context.Background(), 1))
 		require.Equal(t, 1, pool.resets[5])
 	})
+}
+
+type barrierConcurrentWriter struct {
+	mu      sync.Mutex
+	buf     []byte
+	arrived atomic.Int32
+	ready   chan struct{}
+}
+
+func (b *barrierConcurrentWriter) ConcurrentWriterAt() bool { return true }
+
+func (b *barrierConcurrentWriter) WriteAt(p []byte, off int64) (int, error) {
+	// 若外层套了全局互斥锁，第二个 worker 无法进入 WriteAt，这里会直接死锁超时；
+	// 只有跳过全局锁并发写入时两个 worker 才能同时到达屏障。
+	if b.arrived.Add(1) == 2 {
+		close(b.ready)
+	}
+	select {
+	case <-b.ready:
+	case <-time.After(time.Second):
+		return 0, fmt.Errorf("WriteAt was serialized unexpectedly")
+	}
+
+	b.mu.Lock()
+	copy(b.buf[off:], p)
+	b.mu.Unlock()
+	return len(p), nil
+}
+
+func TestDownloadConcurrentWriterAtSkipsGlobalMutex(t *testing.T) {
+	// BestThreads 仅在文件 >= 1 MiB 时启用多线程，故构造 1 MiB + 2*4KiB 以确保 2 个 worker 并发运行。
+	const partSize = 512 * 1024
+	payload := makePayload(partSize*2 + 4096)
+	dst := &barrierConcurrentWriter{
+		buf:   make([]byte, len(payload)),
+		ready: make(chan struct{}),
+	}
+
+	invoker := stubInvoker(func(ctx context.Context, req *tg.UploadGetFileRequest) (tg.UploadFileClass, error) {
+		end := min(int(req.Offset)+req.Limit, len(payload))
+		return &tg.UploadFile{Bytes: append([]byte(nil), payload[req.Offset:end]...)}, nil
+	})
+	elem := &stubElem{
+		loc:  &tg.InputDocumentFileLocation{ID: 11},
+		size: int64(len(payload)),
+		dc:   5,
+		to:   dst,
+	}
+	prog := &recordProgress{}
+
+	dl := New(Options{
+		Pool:     newStubPool(5, invoker),
+		Threads:  2,
+		Iter:     &sliceIter{elems: []Elem{elem}},
+		Progress: prog,
+		PartSize: partSize,
+	})
+	require.NoError(t, dl.Download(context.Background(), 1))
+	require.NoError(t, prog.doneErr)
+	require.True(t, bytes.Equal(payload, dst.buf))
 }

@@ -8,11 +8,10 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/iyear/tdl/app/up"
-	"github.com/iyear/tdl/core/logctx"
 	"github.com/iyear/tdl/core/storage"
 )
 
-func NewUpload() *cobra.Command {
+func NewUpload(rt *Runtime) *cobra.Command {
 	var opts up.Options
 
 	cmd := &cobra.Command{
@@ -21,14 +20,22 @@ func NewUpload() *cobra.Command {
 		Short:   "Upload anything to Telegram",
 		GroupID: groupTools.ID,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return tRun(cmd.Context(), func(ctx context.Context, c *telegram.Client, kvd storage.Storage) error {
-				if opts.Thread != 0 && opts.Chat == "" {
-					return errors.New("error flags: --chat should be set when --topic is set")
-				}
-				if opts.Chat != "" && opts.To != "" {
-					return errors.New("conflicting flags: --chat and --to cannot be set at the same time")
-				}
-				return up.Run(logctx.Named(ctx, "up"), c, kvd, opts)
+			if opts.Thread != 0 && opts.Chat == "" {
+				return errors.New("error flags: --chat should be set when --topic is set")
+			}
+			if opts.Chat != "" && opts.To != "" {
+				return errors.New("conflicting flags: --chat and --to cannot be set at the same time")
+			}
+
+			opts.PoolSize = rt.cfg.PoolSize
+			opts.Threads = rt.cfg.Threads
+			opts.Limit = rt.cfg.Limit
+			opts.Delay = rt.cfg.Delay
+			opts.ReconnectTimeout = rt.cfg.ReconnectTimeout
+			opts.DisableProgressPS = rt.cfg.DisableProgressPS
+
+			return rt.RunClient(cmd.Context(), "up", func(ctx context.Context, c *telegram.Client, kvd storage.Storage) error {
+				return up.Run(ctx, c, kvd, opts)
 			})
 		},
 	}
