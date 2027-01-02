@@ -2,6 +2,10 @@ name: release
 
 on:
   workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to build and publish (e.g. v27.0102.0)'
+        required: true
   push:
     tags:
       - 'v*'
@@ -10,36 +14,89 @@ permissions:
   contents: write
 
 jobs:
-  homebrew:
-    runs-on: ubuntu-22.04
-    steps:
-      - name: Bump Homebrew formula
-        uses: dawidd6/action-homebrew-bump-formula@v8
-        with:
-          token: ${{ secrets.RELEASE_TOKEN }}
-          formula: telegram-downloader
-  goreleaser:
+  release:
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
-      - name: Fetch all tags
-        run: git fetch --force --tags
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+
       - name: Set up Go
         uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
           cache: true
-      - name: Get previous tag
-        run: echo "PREV_TAG=$(git describe --tags --match "v*" --abbrev=0 HEAD^)" >> $GITHUB_ENV
-      - name: Run GoReleaser
-        uses: goreleaser/goreleaser-action@v7
-        with:
-          distribution: goreleaser
-          version: v1.18.2
-          args: release --rm-dist --timeout 1h
+
+      - name: Build release archives
+        shell: bash
         env:
-          GITHUB_TOKEN: ${{ secrets.RELEASE_TOKEN }}
-          GORELEASER_PREVIOUS_TAG: ${{ env.PREV_TAG }}
+          TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          VERSION="${TAG#v}"
+          COMMIT="$(git rev-parse --short HEAD)"
+          COMMIT_DATE="$(git show -s --format=%cI HEAD)"
+          LDFLAGS="-s -w -X github.com/iyear/tdl/pkg/consts.Version=${VERSION} -X github.com/iyear/tdl/pkg/consts.Commit=${COMMIT} -X github.com/iyear/tdl/pkg/consts.CommitDate=${COMMIT_DATE}"
+
+          DIST_DIR=".tdl/dist"
+          rm -rf "${DIST_DIR}"
+          mkdir -p "${DIST_DIR}"
+
+          targets=(
+            "linux amd64 - Linux_64bit tar.gz"
+            "linux 386 - Linux_32bit tar.gz"
+            "linux arm64 - Linux_arm64 tar.gz"
+            "linux arm 5 Linux_armv5 tar.gz"
+            "linux arm 6 Linux_armv6 tar.gz"
+            "linux arm 7 Linux_armv7 tar.gz"
+            "linux riscv64 - Linux_riscv64 tar.gz"
+            "linux loong64 - Linux_loong64 tar.gz"
+            "darwin amd64 - MacOS_64bit tar.gz"
+            "darwin arm64 - MacOS_arm64 tar.gz"
+            "windows amd64 - Windows_64bit zip"
+            "windows 386 - Windows_32bit zip"
+            "windows arm64 - Windows_arm64 zip"
+          )
+
+          for entry in "${targets[@]}"; do
+            read -r goos goarch goarm label fmt <<< "${entry}"
+            stage="${DIST_DIR}/stage_${label}"
+            mkdir -p "${stage}"
+            bin="tdl"
+            if [ "${goos}" = "windows" ]; then
+              bin="tdl.exe"
+            fi
+
+            echo "Building ${goos}/${goarch} -> tdl_${label}.${fmt}"
+            if [ "${goarm}" = "-" ]; then
+              CGO_ENABLED=0 GOOS="${goos}" GOARCH="${goarch}" go build -trimpath -ldflags "${LDFLAGS}" -o "${stage}/${bin}" .
+            else
+              CGO_ENABLED=0 GOOS="${goos}" GOARCH="${goarch}" GOARM="${goarm}" go build -trimpath -ldflags "${LDFLAGS}" -o "${stage}/${bin}" .
+            fi
+
+            cp LICENSE README.md README_zh.md "${stage}/"
+            if [ "${fmt}" = "zip" ]; then
+              (cd "${stage}" && zip -q -r "../tdl_${label}.zip" .)
+            else
+              tar -C "${stage}" -czf "${DIST_DIR}/tdl_${label}.tar.gz" .
+            fi
+            rm -rf "${stage}"
+          done
+
+          (cd "${DIST_DIR}" && sha256sum *.tar.gz *.zip > tdl_checksums.txt)
+          ls -lh "${DIST_DIR}"
+
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" .tdl/dist/* --clobber
+          else
+            gh release create "${TAG}" .tdl/dist/* --title "${TAG}" --generate-notes
+          fi
